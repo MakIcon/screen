@@ -993,7 +993,7 @@ var require_utils = __commonJS({
   "extensions/mineflayer-bot/pathfinding/dist/utils.js"(exports2) {
     "use strict";
     Object.defineProperty(exports2, "__esModule", { value: true });
-    exports2.Task = exports2.getScaffoldCount = exports2.debug = void 0;
+    exports2.Task = exports2.getScaffoldCount = exports2.getScaffoldItems = exports2.debug = void 0;
     exports2.printBotControls = printBotControls;
     exports2.faceToVec = faceToVec;
     exports2.interpolateStepPoints = interpolateStepPoints;
@@ -1060,10 +1060,15 @@ var require_utils = __commonJS({
       console.trace(...args);
     };
     exports2.debug = debug;
-    var getScaffoldCount = (bot) => {
+    var getScaffoldItems = (bot) => {
       if (!cacheWorld_12.BlockInfo.initialized)
         throw new Error("BlockInfo not initialized");
-      const amt = bot.inventory.items().reduce((acc, item) => cacheWorld_12.BlockInfo.scaffoldingBlockItems.has(item.type) ? item.count + acc : acc, 0);
+      const items = bot.inventory.items();
+      return bot.pathfinder?.scaffoldItems?.(items) ?? items.filter((item) => cacheWorld_12.BlockInfo.scaffoldingBlockItems.has(item.type));
+    };
+    exports2.getScaffoldItems = getScaffoldItems;
+    var getScaffoldCount = (bot) => {
+      const amt = (0, exports2.getScaffoldItems)(bot).reduce((acc, item) => item.count + acc, 0);
       if (bot.game.gameMode === "creative") {
         return amt > 0 ? Infinity : 0;
       }
@@ -1751,7 +1756,7 @@ var require_interactionUtils = __commonJS({
             return bot.inventory.items().find((item) => item.name === "water_bucket") ?? null;
           }
           case "solid": {
-            return bot.inventory.items().find((item) => cacheWorld_12.BlockInfo.scaffoldingBlockItems.has(item.type)) ?? null;
+            return (0, utils_1.getScaffoldItems)(bot)[0] ?? null;
           }
           case "replaceable": {
             throw new Error("Not implemented");
@@ -2069,12 +2074,6 @@ var require_interactionUtils = __commonJS({
           }
           case "solid": {
             await (0, miningGround_12.waitForMiningGround)(bot, () => this.cancelled || this.move.aborted || bot.pathfinder.abortCalculation);
-            if (item === null) {
-              if (this.getCurrentItem(bot) !== null)
-                await bot.unequip(this.offhand ? "off-hand" : "hand");
-            } else if (this.getCurrentItem(bot) !== item) {
-              await this.equipItem(bot, item);
-            }
             const block = await bot.world.getBlock(this.vec);
             if (block == null) {
               logBreak("Error: Block is null");
@@ -2087,6 +2086,12 @@ var require_interactionUtils = __commonJS({
             const aim = hit != null ? hit.intersect.minus((0, utils_1.faceToVec)(hit.face).scaled(1e-3)) : this.vec.offset(0.5, 0.5, 0.5);
             logBreak(`Looking at the reachable face of ${this.vec} to start digging.`);
             await bot.lookAt(aim, this.settings.forceLook);
+            if (!bot.pathfinder.handlesDigTool?.() && this.getCurrentItem(bot) !== item) {
+              if (item === null)
+                await bot.unequip(this.offhand ? "off-hand" : "hand");
+              else
+                await this.equipItem(bot, item);
+            }
             logBreak(`Calling bot.dig on ${block.name}`);
             this._breakTask = bot.dig(block, this.settings.forceLook, "raycast");
             await this._breakTask;
@@ -2538,12 +2543,14 @@ var require_goals = __commonJS({
         const bot = node.bot;
         await bot.lookAt(new vec3_1.Vec3(this.x, this.y, this.z));
         await bot.lookAt(new vec3_1.Vec3(this.x, this.y, this.z), true);
-        const item = bot.pathingUtil.bestHarvestingTool(this.block);
-        if (item != null)
-          await bot.equip(item, "hand");
-        else
-          await bot.unequip("hand");
-        bot.updateHeldItem();
+        if (!bot.pathfinder.handlesDigTool?.()) {
+          const item = bot.pathingUtil.bestHarvestingTool(this.block);
+          if (item != null)
+            await bot.equip(item, "hand");
+          else
+            await bot.unequip("hand");
+          bot.updateHeldItem();
+        }
         await bot.dig(this.block, "ignore", "raycast");
       }
     };

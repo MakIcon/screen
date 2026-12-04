@@ -800,6 +800,7 @@ mod tests {
             assert!(directory.join(name).is_file(), "missing {name}");
         }
         fs::write(directory.join("mineflayer-fabric.cjs"), "stale library").unwrap();
+        fs::write(directory.join("gathering.cjs"), "stale logging controller").unwrap();
         fs::write(directory.join("player-control.cjs"), "stale relay").unwrap();
         fs::write(
             directory.join("warehouse-geometry.cjs"),
@@ -807,6 +808,10 @@ mod tests {
         )
         .unwrap();
         sync_mineflayer_worker(&directory).unwrap();
+        assert_eq!(
+            fs::read_to_string(directory.join("gathering.cjs")).unwrap(),
+            include_str!("../../../extensions/mineflayer-bot/gathering.cjs")
+        );
         let library = fs::read_to_string(directory.join("mineflayer-fabric.cjs")).unwrap();
         assert!(library.contains("mineflayer-fabric 0.2.1"));
         assert!(library.contains("blockCollisionShapes"));

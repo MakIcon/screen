@@ -1895,7 +1895,9 @@ test("a connected forest keeps chopping the nearby branch before following a low
 test("reachable tree logs are chopped together with one axe selection before chasing drops", async (t) => {
   const f = fixture();
   t.after(() => f.work.dispose());
-  f.items.push(f.item("iron_axe"));
+  const held = f.item("diamond_axe", 9);
+  f.items.push(f.item("feather"), f.item("iron_pickaxe"), f.item("iron_axe"), f.item("diamond_axe"), held);
+  f.bot.heldItem = held;
   for (let y = 64; y <= 66; y++) f.put("spruce_log", 2, y);
   let scans = 0;
   const find = f.bot.findBlocks;
@@ -1911,7 +1913,8 @@ test("reachable tree logs are chopped together with one axe selection before cha
   f.work.enqueue({ kind: "forest", count: 3, scaffold: false });
   await until(f, () => f.work.snapshot.history.length === 1);
   assert.equal(f.work.snapshot.history[0].collected, 3);
-  assert.deepEqual(f.equipped, ["iron_axe"]);
+  assert.deepEqual(f.equipped, []);
+  assert.ok(f.dug.every(({ hand }) => hand === "diamond_axe"));
   assert.equal(scans, 1, "reuse the loaded targets while chopping the tree");
 });
 
@@ -2591,6 +2594,56 @@ for (const replant of [undefined, false]) test(
   assert.equal(f.work.snapshot.history[0].mined, 2);
   assert.deepEqual(planted.map(({ soil, held }) => [soil.x, soil.y, held]),
     replant === false ? [] : [[2, 63, "birch_sapling"]]);
+});
+
+test("a quota that cuts only the stump keeps its planting site clear while the crown is standing", async (t) => {
+  const f = fixture();
+  t.after(() => f.work.dispose());
+  f.put("grass_block", 2, 63);
+  f.put("oak_log", 2, 64);
+  const crown = f.put("oak_log", 2, 68);
+  f.items.push(f.item("oak_sapling"));
+  let placements = 0;
+  f.bot.placeBlock = async () => { placements++; };
+  f.work.enqueue({ kind: "forest", radius: 8, count: 1, scaffold: false });
+  await until(f, () => f.work.snapshot.history.length === 1);
+  assert.equal(f.bot.blockAt(crown.position).name, "oak_log");
+  assert.equal(f.bot.blockAt(new Vec3(2, 64, 0)).name, "air");
+  assert.equal(placements, 0);
+});
+
+for (const [species, stock, count, replant, expected] of [
+  ["spruce", 3, 0, true, 0],
+  ["jungle", 4, 0, true, 4],
+  ["dark_oak", 4, 0, true, 4],
+  ["pale_oak", 4, 0, true, 4],
+  ["spruce", 4, 0, false, 0],
+  ["jungle", 4, 4, true, 0],
+]) test(`2×2 replanting for ${species} with ${stock} saplings, count=${count}, replant=${replant}`, async (t) => {
+  const f = fixture();
+  t.after(() => f.work.dispose());
+  const roots = [[2, 0], [3, 0], [2, 1], [3, 1]];
+  for (const [x, z] of roots) {
+    f.put("grass_block", x, 63, z);
+    f.put(`${species}_log`, x, 64, z);
+    f.put(`${species}_log`, x, 65, z);
+  }
+  const sapling = `${species}_sapling`;
+  f.items.push({ ...f.item(sapling), count: 2 }, { ...f.item(sapling), count: stock - 2 });
+  const planted = [];
+  f.bot.placeBlock = async (soil, face) => {
+    const { x, y, z } = soil.position.plus(face);
+    assert.equal(f.bot.heldItem.name, sapling);
+    assert.ok(f.bot.heldItem.count > 0);
+    f.bot.heldItem.count--;
+    f.put(sapling, x, y, z);
+    planted.push(`${x},${z}`);
+  };
+  f.work.enqueue({ kind: "forest", radius: 8, count, scaffold: false, replant });
+  await until(f, () => f.work.snapshot.history.length === 1);
+  assert.equal(f.work.snapshot.history[0].mined, count || 8);
+  assert.equal(f.work.snapshot.history[0].planted, expected);
+  assert.deepEqual(planted.sort(), expected ? roots.map(pos => pos.join(",")).sort() : []);
 });
 
 test("a crew bot never routes through another bot's passage floor or the block under a player", async (t) => {

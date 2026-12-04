@@ -1,8 +1,31 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import type { Item as Stack } from 'prismarine-item'
 import { Vec3 } from 'vec3'
 import { createPlugin, goals, movementProviders } from '../src'
 import { createCacheWorld } from './setup'
+import { PlaceHandler } from '../src/mineflayer-specific/movements/interactionUtils'
+import { getScaffoldCount } from '../src/utils'
+
+test('a job can use logs for scaffolding without changing the default supply for other routes', async () => {
+  const { rig } = createCacheWorld('26.1.2', 64, new Vec3(0.5, 64, 0.5), { renderDistance: 1 })
+  const { bot } = rig
+  bot.loadPlugin(createPlugin())
+  const Item = require('prismarine-item')(rig.mcData)
+  bot.inventory.slots[9] = new Item(rig.mcData.itemsByName.cobblestone.id, 2)
+  bot.inventory.slots[10] = new Item(rig.mcData.itemsByName.oak_log.id, 4)
+  const step = PlaceHandler.fromVec(new Vec3(1, 63, 0), 'solid')
+  try {
+    assert.equal(getScaffoldCount(bot), 2)
+    assert.equal(step.getItem(bot)?.name, 'cobblestone')
+    bot.pathfinder.scaffoldItems = (items: Stack[]) => items.filter(item => item.name === 'oak_log')
+    assert.equal(getScaffoldCount(bot), 4)
+    assert.equal(step.getItem(bot)?.name, 'oak_log')
+    bot.pathfinder.scaffoldItems = undefined
+    assert.equal(getScaffoldCount(bot), 2)
+    assert.equal(step.getItem(bot)?.name, 'cobblestone')
+  } finally { await bot.pathfinder.destroy(); rig.stopPassivePhysics() }
+})
 
 for (const scenario of [
   { name: 'a level bridge from a high pillar', startY: 84, targetY: 84, targetX: 12, targetZ: 0, parkour: false, count: 64 },

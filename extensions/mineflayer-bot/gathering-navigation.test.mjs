@@ -3,6 +3,7 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import worker from "./worker.cjs";
+import { NavigationError } from "./pathfinder.cjs";
 import gathering from "./gathering.cjs";
 import commands from "./gathering-commands.cjs";
 
@@ -1338,6 +1339,310 @@ for (const automatic of [false, true]) test(`storage replans its original destin
   assert.ok(executions > 3);
   assert.equal(controller.snapshot.history[0].deposited, 5);
   if (automatic) assert.ok(bot.entity.position.x > 75, 'unloading is independent of the two-block mining radius');
+});
+
+for (const variant of ["spruce", "jungle", "damaged spruce"]) test(`a 2×2 ${variant} trunk is climbed and dismantled down its center`,
+  { timeout: 75000 }, async (t) => {
+    const version = "26.1.2";
+    const world = createFlatWorld(version, 64, { renderDistance: 2 });
+    const damaged = variant === "damaged spruce";
+    const spruce = variant !== "jungle";
+    const species = spruce ? "spruce" : "jungle";
+    const height = damaged ? 5 : spruce ? 16 : 10;
+    const base = new Vec3(species === "spruce" ? 4 : 3, 64, 0);
+    const center = base.offset(1, 0, 1);
+    const corners = [[0, 0], [1, 0], [1, 1], [0, 1]];
+    const roots = corners.map(([x, z]) => base.offset(x, 0, z));
+    const logs = [];
+    for (const root of roots) {
+      world.setBlock(root.offset(0, -1, 0), spruce ? "podzol" : "grass_block");
+      for (let y = damaged && root.equals(base) ? 1 : 0; y < height; y++) logs.push(root.offset(0, y, 0));
+    }
+    logs.push(base.offset(0, height, 0));
+    if (!spruce) logs.push(base.offset(-1, height, 0));
+    for (const pos of logs) world.setBlock(pos, `${species}_log`);
+    for (const root of roots) world.setBlock(root.offset(0, height + 1, 0), `${species}_leaves`);
+    if (spruce) {
+      for (const [x, z] of [[-1, 0], [-1, 1], [0, -1], [1, -1], [2, 0], [2, 1], [0, 2], [1, 2]])
+        world.setBlock(base.offset(x, 0, z), "fern");
+    }
+    const hub = createHub();
+    const reservations = [];
+    let waitedForLease = false;
+    const hooks = species === "jungle" ? { crew: {
+      request: async (op, input) => {
+        if (op === "target" && input.all && !waitedForLease) {
+          const blocked = input.positions.at(-1);
+          assert.ok(hub.handle("helper", op, { dim: input.dim, positions: [blocked] }).pos);
+          const reply = hub.handle("logger", op, input);
+          assert.equal(reply.pos, null);
+          hub.handle("helper", op, { dim: input.dim, positions: [] });
+          waitedForLease = true;
+          return reply;
+        }
+        const reply = hub.handle("logger", op, input);
+        if (op === "target" && reply.all) reservations.push(input.positions);
+        return reply;
+      },
+      setBeat() {},
+    } } : {};
+    const { rig, bot, controller, messages } = prepare(version, world, false, undefined, {}, hooks);
+    t.after(async () => { await controller.dispose(); await bot.pathfinder.destroy(); rig.stopPassivePhysics(); });
+    controller.settings.smoothAim = false;
+    let rejectedEntry = false;
+    if (spruce) {
+      // Keep the tall fixture short while retaining the real jump/fall physics.
+      bot.game.gameMode = "creative";
+      const goto = bot.pathfinder.goto.bind(bot.pathfinder);
+      bot.pathfinder.goto = async (goal, options) => {
+        if (!rejectedEntry && goal.x === base.x - 1 && goal.y === base.y && goal.z === base.z) {
+          rejectedEntry = true;
+          throw new NavigationError("noPath", "first entry temporarily blocked");
+        }
+        return goto(goal, options);
+      };
+    }
+    const runtime = createRequire(new URL("./package.json", import.meta.url));
+    const Item = createRequire(runtime.resolve("mineflayer"))("prismarine-item")(bot.registry);
+    for (const [name, count, slot] of [["netherite_axe", 1, 36], [`${species}_sapling`, 4, 37], ["dirt", 32, 38]]) {
+      const item = new Item(bot.registry.itemsByName[name].id, count, 0);
+      item.slot = slot;
+      bot.inventory.slots[slot] = item;
+    }
+    bot.updateHeldItem();
+    bot.pathingUtil.refresh();
+    bot.placeBlock = (block, face) => bot._placeBlockWithOptions(block, face);
+    bot.findBlocks = (options) => logs.filter(pos => {
+      const block = bot.blockAt(pos);
+      return options.matching.includes(block.type) && (!options.useExtraInfo || options.useExtraInfo(block));
+    }).slice(0, options.count);
+    const broken = [], standing = new Set(), placed = [], descentRoutes = [];
+    const removedVines = new Set();
+    let vineOnStep, vineOnDescent, vineAtExit;
+    const distantVine = base.offset(-1, 6, -1);
+    if (!spruce) world.setBlock(distantVine, "vine");
+    let descending = false, nudged = false;
+    world.on("blockUpdate", (oldBlock, newBlock) => {
+      if (oldBlock?.name === "vine" && newBlock?.name === "air") removedVines.add(oldBlock.position.toString());
+      if (oldBlock?.name !== `${species}_log` || newBlock?.name !== "air") return;
+      const log = oldBlock.position.clone(), feet = bot.entity.position.clone();
+      if (log.y === base.y + height - 1 && feet.y === base.y + height && feet.xzDistanceTo(center) < 0.2)
+        descending = true;
+      broken.push({ log, feet });
+      if (!spruce && !vineOnStep && !descending && log.y === base.y + 1) {
+        vineOnStep = log.clone();
+        world.setBlock(vineOnStep, "vine");
+      }
+      if (!spruce && descending && !vineOnDescent && log.y === base.y + 3 &&
+          roots.every(root => bot.blockAt(root.offset(0, 3, 0))?.name !== "jungle_log")) {
+        vineOnDescent = feet.floored();
+        world.setBlock(vineOnDescent, "vine");
+        bot.entity.onGround = false;
+      }
+      if (!spruce && descending && !vineAtExit && log.y === base.y &&
+          roots.every(root => bot.blockAt(root)?.name !== "jungle_log")) {
+        vineAtExit = broken[0].feet.floored();
+        world.setBlock(vineAtExit, "vine");
+      }
+    });
+    bot.on("physicsTick", () => {
+      if (bot.entity.onGround) standing.add(bot.entity.position.floored().toString());
+      if (!spruce && descending && !nudged && bot.entity.onGround && bot.entity.position.y === base.y + 3) {
+        bot.entity.position.x = center.x + 0.24;
+        nudged = true;
+      }
+    });
+    bot.on("goalSet", goal => { if (descending && goal.y > base.y) descentRoutes.push(goal.y); });
+    bot.on("blockPlaced", (_old, block) => placed.push(block.name));
+    controller.enqueue({ kind: "forest", radius: spruce ? 12 : 20, scaffold: true, count: spruce ? 0 : logs.length });
+    try { await waitForJob(controller, 70000); }
+    catch (error) {
+      t.diagnostic(JSON.stringify({ messages, broken, feet: bot.entity.position }));
+      throw error;
+    }
+    const history = controller.snapshot.history[0];
+    assert.equal(history.mined, logs.length, JSON.stringify({ history, messages, broken, feet: bot.entity.position }));
+    assert.ok(!messages.some(message => message.includes("Спиральная рубка прервана")), JSON.stringify({ messages, broken }));
+    // Any remaining corner logs come off the same layer before its last support.
+    const descent = broken.filter(({ log, feet }) => roots.some(root => root.x === log.x && root.z === log.z) &&
+      log.y < base.y + height && feet.xzDistanceTo(center) < 0.2 && Math.abs(feet.y - log.y - 1) < 0.08);
+    const stairs = [...new Map(descent.map(record => [record.log.y, record])).values()];
+    assert.deepEqual(stairs.map(({ log }) => log.y), Array.from({ length: height }, (_, i) => base.y + height - 1 - i),
+      JSON.stringify({ broken, messages }));
+    assert.ok(descent.every(({ log }, i) => !i || log.y <= descent[i - 1].log.y));
+    const ascent = [...stairs].reverse();
+    const headroom = new Set(ascent.flatMap(({ log }) => [1, 2, 3].map(y => log.offset(0, y, 0).toString())));
+    const ascentCuts = broken.slice(0, broken.indexOf(descent[0])).filter(({ log }) => log.y < base.y + height);
+    assert.ok(ascentCuts.every(({ log, feet }) => headroom.has(log.toString()) && log.y >= Math.floor(feet.y)),
+      JSON.stringify({ ascentCuts, messages }));
+    assert.equal(descent.filter(({ log }) => log.y === base.y).length, damaged ? 3 : 4,
+      "leave every remaining log at the base for the descent");
+    for (const [i, { log, feet }] of stairs.entries()) {
+      assert.ok(standing.has(log.offset(0, 1, 0).toString()), `stood on ${log} during ascent`);
+      assert.equal(broken.findLast(({ log: last }) => last.y === log.y && roots.some(root => root.x === last.x && root.z === last.z))?.feet,
+        feet, `the last log in the layer is broken from the center: ${log}`);
+      if (i) assert.equal(log.xzDistanceTo(stairs[i - 1].log), 1);
+    }
+    assert.equal(bot.entity.position.y, base.y);
+    assert.equal(bot.entity.onGround, true);
+    assert.deepEqual(placed, Array(4).fill(`${species}_sapling`), JSON.stringify({ history, messages, feet: bot.entity.position }));
+    for (const root of roots) assert.equal(bot.blockAt(root).name, `${species}_sapling`);
+    assert.deepEqual(descentRoutes, [], "stay on the trunk rather than route around its edge between landings");
+    if (spruce) {
+      if (!damaged) assert.ok(rejectedEntry, "try another side before falling back to scaffolding");
+    } else {
+      assert.ok(nudged, "exercise local centering after a low landing");
+      assert.ok(waitedForLease, "retry a busy trunk without starting a tower");
+      assert.ok(vineOnStep && removedVines.has(vineOnStep.toString()), "clear a newly grown vine before jumping");
+      assert.ok(vineOnDescent && removedVines.has(vineOnDescent.toString()), "detach when a vine appears after sawing the support");
+      assert.ok(vineAtExit && removedVines.has(vineAtExit.toString()), "clear vines that appeared on the way out");
+      assert.equal(bot.blockAt(distantVine).name, "vine");
+      assert.equal(reservations[0]?.length, logs.length, "reserves both crew cells together");
+    }
+  });
+
+for (const scenario of ["tower", "bridge", "restock", "replacement"]) test({
+  tower: "forest picks up its first logs to reach a high single trunk and removes the wooden tower",
+  bridge: "forest builds a log bridge to a long crown and removes the bridge before the tower",
+  restock: "forest safely reuses its supports when a distant branch outlasts the first supply",
+  replacement: "forest finishes the last log behind leaves and preserves a scaffold block replaced by another player",
+}[scenario],
+  { timeout: 85000 }, async (t) => {
+    const version = "26.1.2";
+    const world = createFlatWorld(version, 64, { renderDistance: 2 });
+    const base = new Vec3(2, 64, 0);
+    const branch = scenario === "bridge" || scenario === "restock";
+    const logs = Array.from({ length: branch ? 9 : 11 }, (_, i) => base.offset(0, i, 0))
+      .filter(pos => scenario !== "replacement" || pos.y !== 73);
+    if (branch) for (let x = 1; x <= (scenario === "restock" ? 11 : 8); x++) logs.push(base.offset(x, 8, 0));
+    for (const pos of logs) world.setBlock(pos, "oak_log");
+    const leaves = logs.at(-1).offset(0, 1, 0);
+    world.setBlock(leaves, "oak_leaves");
+    const covering = [leaves.offset(0, -2, 0), ...[[-1, 0], [1, 0], [0, -1], [0, 1]]
+      .map(([dx, dz]) => leaves.offset(dx, -1, dz))];
+    if (scenario === "replacement") {
+      for (const pos of covering) world.setBlock(pos, "oak_leaves");
+    }
+    const { rig, bot, controller, messages } = prepare(version, world);
+    t.after(async () => { await controller.dispose(); await bot.pathfinder.destroy(); rig.stopPassivePhysics(); });
+    const runtime = createRequire(new URL("./package.json", import.meta.url));
+    const Item = createRequire(runtime.resolve("mineflayer"))("prismarine-item")(bot.registry);
+    const axe = new Item(bot.registry.itemsByName.netherite_axe.id, 1, 0);
+    axe.slot = 36;
+    bot.inventory.slots[axe.slot] = axe;
+    bot.updateHeldItem();
+    bot.pathingUtil.refresh();
+    const wooden = bot.registry.itemsByName.oak_log.id;
+    const placements = [], removals = [], digs = [], loot = [];
+    let replaced;
+    const artificial = new Set();
+    const cells = new Set(logs.map(pos => pos.toString()));
+    bot.findBlocks = ({ matching, count, useExtraInfo }) => [...logs, ...placements.map(p => p.pos)]
+      .filter(pos => {
+        const block = bot.blockAt(pos);
+        return matching.includes(block.type) && (!useExtraInfo || useExtraInfo(block));
+      }).slice(0, count);
+    bot.on("blockPlaced", (_old, block) => {
+      const pos = block.position.clone();
+      placements.push({ pos, name: block.name, broken: digs.length });
+      artificial.add(pos.toString());
+    });
+    bot.on("diggingCompleted", block => {
+      const pos = block.position, key = pos.toString();
+      if (artificial.delete(key)) removals.push({ pos, broken: digs.length });
+      else if (cells.has(key)) {
+        digs.push(pos);
+        if (scenario === "replacement" && digs.length === logs.length && placements.length) {
+          replaced = placements[0].pos;
+          artificial.delete(replaced.toString());
+          world.setBlock(replaced, "stone");
+        }
+      }
+      else return;
+      const drop = { id: 1000 + loot.length, position: pos.offset(0.5, 0.35, 0.5), isValid: true,
+        getDroppedItem: () => ({ name: "oak_log", type: wooden, count: 1 }) };
+      loot.push(drop);
+      bot.entities[drop.id] = drop;
+      bot.emit("itemDrop", drop);
+    });
+    let lowestGround = Infinity;
+    bot.on("physicsTick", () => {
+      const feet = bot.entity.position;
+      lowestGround = Math.min(lowestGround, feet.y);
+      for (const drop of loot) {
+        if (!drop.isValid) continue;
+        if (bot.blockAt(drop.position.offset(0, -0.25, 0))?.boundingBox === "empty") {
+          drop.position.y = Math.max(64.125, drop.position.y - 0.25);
+          bot.emit("entityMoved", drop);
+        }
+        if (feet.xzDistanceTo(drop.position) > 0.78 || Math.abs(drop.position.y - feet.y) > 1.4) continue;
+        const existing = bot.inventory.items().find(item => item.type === wooden);
+        if (existing) existing.count++;
+        else {
+          const item = new Item(wooden, 1, 0);
+          item.slot = 37;
+          bot.inventory.slots[item.slot] = item;
+        }
+        bot.emit("playerCollect", bot.entity, drop);
+        drop.isValid = false;
+        delete bot.entities[drop.id];
+        bot.emit("entityGone", drop);
+      }
+    });
+    controller.enqueue({ kind: "forest", radius: 24, scaffold: true, replant: false });
+    await waitForJob(controller, 80000);
+    const detail = JSON.stringify({ messages, digs, placements, removals, feet: bot.entity.position });
+    assert.equal(controller.snapshot.history[0].mined, logs.length, detail);
+    assert.equal(controller.snapshot.history[0].outcome, "готово", detail);
+    assert.ok(placements.length > 0 && placements.every(p => p.name === "oak_log"), detail);
+    assert.ok(placements[0].broken > 0, "construction uses wood already harvested from the tree");
+    if (scenario === "restock") {
+      assert.ok(removals.some(p => p.broken < logs.length), "go back down for more supplies before giving up on the last log");
+      assert.equal(removals.length, placements.length, detail);
+    } else {
+      assert.ok(removals.every(p => p.broken === logs.length), detail);
+      assert.deepEqual(removals.map(({ pos }) => pos), [...placements].reverse().map(({ pos }) => pos)
+        .filter(pos => !replaced?.equals(pos)), detail);
+    }
+    const columns = new Set(placements.map(({ pos }) => `${pos.x},${pos.z}`));
+    if (branch) assert.ok(columns.size > 1, detail);
+    else assert.equal(columns.size, 1, detail);
+    assert.equal(artificial.size, 0);
+    assert.equal(controller.snapshot.history[0].collected, logs.length, detail);
+    assert.equal(bot.blockAt(leaves).name, "oak_leaves");
+    if (scenario === "replacement") {
+      assert.ok(covering.some(pos => bot.blockAt(pos).name === "air"));
+      assert.ok(replaced && bot.blockAt(replaced).name === "stone");
+    }
+    assert.equal(lowestGround, 64);
+    assert.ok(bot.entity.onGround && bot.entity.position.y <= (replaced ? 65 : 64), detail);
+  },
+);
+
+test("ordinary forest steps off the stump and finishes a crown above an old three-block gap", { timeout: 25000 }, async (t) => {
+  const version = "26.1.2";
+  const world = createFlatWorld(version, 64, { renderDistance: 2 });
+  const stump = new Vec3(4, 64, 0), lastLog = stump.offset(0, 4, 0);
+  const glass = stump.offset(1, 0, 0);
+  world.setBlock(stump, "birch_log");
+  world.setBlock(lastLog, "birch_log");
+  world.setBlock(lastLog.offset(0, 1, 0), "birch_leaves");
+  world.setBlock(glass, "glass");
+  const { rig, bot, controller, messages } = prepare(version, world, false, stump.offset(0.5, 1, 0.5));
+  t.after(async () => { await controller.dispose(); await bot.pathfinder.destroy(); rig.stopPassivePhysics(); });
+  const broken = [];
+  bot.on("diggingCompleted", block => broken.push(block.position));
+  bot.findBlocks = ({ matching, count, useExtraInfo }) => [lastLog, stump].filter(pos => {
+    const block = bot.blockAt(pos);
+    return matching.includes(block.type) && (!useExtraInfo || useExtraInfo(block));
+  }).slice(0, count);
+  controller.settings.scanLimit = 1;
+  controller.enqueue({ kind: "forest", radius: 12, scaffold: false, replant: false });
+  await waitForJob(controller, 22000);
+  assert.equal(controller.snapshot.history[0].mined, 2, messages.join("\n"));
+  assert.deepEqual(broken, [stump, lastLog]);
+  assert.equal(bot.blockAt(glass).name, "glass");
+  assert.equal(bot.entity.onGround, true);
 });
 
 for (const canopy of [false, true]) test(

@@ -868,6 +868,7 @@ async function main () {
     let chaoticMovement = null
     const playerControl = config.playerControl ? require('./player-control.cjs').createPlayerControl(bot, {
       accountUuid: config.account.uuid,
+      serverKey: JSON.stringify([canonicalHost.replace(/\.$/, ''), address.port]),
       prepare: preparePlayerControl,
       onStatus: playerControl => emit('player_control', { playerControl }),
       onError: error => emit('error', { error: `Управление из Minecraft: ${error.message}` })

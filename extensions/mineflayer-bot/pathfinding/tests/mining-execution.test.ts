@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import type { Block } from 'prismarine-block'
 import { Vec3 } from 'vec3'
 import { createPlugin, goals, waitForMiningGround } from '../src'
 import { BreakHandler } from '../src/mineflayer-specific/movements/interactionUtils'
@@ -29,6 +30,27 @@ test('mining waits for actual reach and an exposed face before starting a block'
     world.setBlock(new Vec3(1, 65, 0), 'air')
     assert.equal((await hidden.performInfo(rig.bot)).ticks, 0)
   } finally { await rig.bot.pathfinder.destroy(); rig.stopPassivePhysics() }
+})
+
+test('route digging leaves the held tool alone when the gathering controller selects it', async () => {
+  const { rig, world } = createCacheWorld('26.1.2', 64, new Vec3(0.5, 64, 0.5))
+  const { bot } = rig
+  bot.loadPlugin(createPlugin())
+  const position = new Vec3(2, 65, 0)
+  const handler = BreakHandler.fromVec(position, 'solid')
+  handler.loadMove({ settings: bot.pathfinder.defaultMoveSettings, aborted: false } as Parameters<BreakHandler['loadMove']>[0])
+  world.setBlock(position, 'spruce_log')
+  bot.entity.onGround = true
+  bot.pathfinder.handlesDigTool = () => true
+  bot.getEquipmentDestSlot = () => { throw new Error('Pathfinder attempted to select its own tool') }
+  bot.dig = async (block: Block) => {
+    assert.equal(block.name, 'spruce_log')
+    world.setBlock(position, 'air')
+  }
+  try {
+    await handler.perform(bot, null)
+    assert.equal(bot.blockAt(position)?.name, 'air')
+  } finally { await bot.pathfinder.destroy(); rig.stopPassivePhysics() }
 })
 
 test('walking through a supported two-high tunnel does not tap sneak at its turns or destination', { timeout: 9000 }, async () => {

@@ -94,7 +94,7 @@ async function startJava263(t, onJoin) {
     const { Vec3 } = require('vec3');
     chunk.setBlockStateId(new Vec3(0, 63, 0), data.blocksByName.stone.minStateId);
     const server = protocol.createServer({
-      'online-mode': false, version: '26.3', port: 0, host: '127.0.0.1',
+      'online-mode': false, version: '26.3', port: 0, host: '127.0.0.1', keepAlive: false,
       beforeLogin(client) {
         const write = client.write.bind(client);
         client.write = (name, packet) => {
@@ -258,6 +258,69 @@ test('the Java 26.3 worker uses the iron axe on the nearby trunk instead of cros
   assert.deepEqual(errors, []);
 });
 
+for (const [species, quota] of [['spruce', 16], ['jungle', 17], ['jungle', 16], ['spruce', 0], ['jungle', 0]]) {
+  test(`the Java 26.3 worker uses a staircase inside a 2×2 ${species} trunk (quota ${quota})`, { timeout: 50000 }, async t => {
+    const digs = [], placements = [];
+    const entrances = [[3, 4], [3, 5], [6, 4], [6, 5], [4, 3], [5, 3], [4, 6], [5, 6]];
+    const hanging = species === 'jungle' && quota === 16;
+    let game, makeItem, data;
+    const { port, errors } = await startJava263(t, (client, setup) => {
+      const { Item, chunk, Vec3 } = setup;
+      game = client;
+      data = setup.data;
+      makeItem = (name, count = 1) => Item.toNotch(new Item(data.itemsByName[name].id, count));
+      for (let x = 0; x < 13; x++) for (let z = 0; z < 13; z++)
+        chunk.setBlockStateId(new Vec3(x, 63, z), data.blocksByName[species === 'spruce' ? 'podzol' : 'grass_block'].defaultState);
+      for (const x of [4, 5]) for (const z of [4, 5]) for (let y = 64; y < 71; y++)
+        chunk.setBlockStateId(new Vec3(x, y, z), data.blocksByName[`${species}_log`].defaultState);
+      if (quota === 17) for (const [x, z] of entrances) {
+        chunk.setBlockStateId(new Vec3(x, 64, z), data.blocksByName.grass_block.defaultState);
+        chunk.setBlockStateId(new Vec3(x, 65, z), data.blocksByName.jungle_leaves.defaultState);
+      }
+      if (hanging) {
+        const workerRequire = createRequire(require.resolve('@wp2508/mineflayer'));
+        const Block = workerRequire('prismarine-block')(workerRequire('prismarine-registry')('26.3'));
+        const { minStateId, maxStateId } = data.blocksByName.vine;
+        const vineState = side => Array.from({ length: maxStateId - minStateId + 1 }, (_, i) => minStateId + i)
+          .find(state => Block.fromStateId(state, 0).getProperties()[side]);
+        for (const [x, z] of entrances) {
+          const side = x === 3 ? 'east' : x === 6 ? 'west' : z === 3 ? 'south' : 'north';
+          for (const y of [64, 65]) chunk.setBlockStateId(new Vec3(x, y, z), vineState(side));
+        }
+        chunk.setBlockStateId(new Vec3(6, 69, 5), vineState('west'));
+      }
+      client.on('block_dig', packet => {
+        if (packet.status === 0) digs.push(packet.location);
+        client.write('acknowledge_player_digging', { sequenceId: packet.sequence });
+        if (packet.status === 3) client.write('block_change', { location: packet.location, type: data.blocksByName.air.defaultState });
+      });
+      client.on('block_place', packet => placements.push(packet));
+    });
+    const running = launchWorker(t, port, {}, '26.3', { movement: { maxDropDown: 2 } });
+    const inventory = () => running.events.findLast(e => e.type === 'bot_inventory')?.inventory;
+    await running.waitFor(events => events.some(e => e.type === 'ready') && inventory()?.slots[36]?.name === 'stone');
+    game.write('set_player_inventory', { slotId: 0, contents: makeItem('netherite_axe') });
+    game.write('set_player_inventory', { slotId: 1, contents: makeItem('dirt', 32) });
+    await running.waitFor(() => inventory()?.slots[36]?.name === 'netherite_axe' && inventory()?.slots[37]?.name === 'dirt');
+    running.child.stdin.write(JSON.stringify({ type: 'command', requestId: `wood-${species}`, message: `forest 16 ${quota} logs scaffold` }) + '\n');
+    const last = () => running.events.findLast(e => e.type === 'gathering')?.gathering;
+    await running.waitFor(() => last()?.history?.length || last()?.phase === 'paused' || placements.length);
+    const detail = () => JSON.stringify({ status: last(), digs, placements,
+      messages: running.events.filter(e => e.type === 'status').map(e => e.message).slice(-12) });
+    assert.equal(placements.length, 0, detail());
+    assert.equal(last().history?.at(-1)?.mined, quota || 28, detail());
+    const logDigs = digs.filter(({ x, z }) => [4, 5].includes(x) && [4, 5].includes(z));
+    assert.ok(logDigs[0]?.y > 64 && logDigs[1]?.y > 64, detail());
+    assert.equal(logDigs.at(-1)?.y, 64, detail());
+    if (hanging) {
+      assert.ok(digs.some(({ x, y, z }) => y === 64 && entrances.some(([bx, bz]) => x === bx && z === bz)), detail());
+      assert.ok(!digs.some(({ x, y, z }) => x === 6 && y === 69 && z === 5), detail());
+    }
+    assert.ok(running.events.some(e => e.type === 'status' && e.message?.includes('винтовой лестнице')), detail());
+    assert.deepEqual(errors, []);
+  });
+}
+
 test('the Java 26.3 worker sends punch when attacking with Custom PvP', { timeout: 15000 }, async t => {
   let game, data;
   const { port, errors } = await startJava263(t, (client, setup) => {
@@ -282,9 +345,11 @@ test('the Java 26.3 worker sends punch when attacking with Custom PvP', { timeou
   assert.deepEqual(errors, []);
 });
 
-test('a Java 26.3 viewer can take and return control without reconnecting the bot', { timeout: 15000 }, async t => {
+test('a Java 26.3 viewer can take control, change worlds and reconnect with correctly encoded packets', { timeout: 15000 }, async t => {
   const changes = new EventEmitter();
-  const modeChanges = [], receivedPositions = [], relayErrors = [], joins = [];
+  const modeChanges = [], receivedPositions = [], selectedSlots = [], closedWindows = [], relayErrors = [], joins = [];
+  const upstreamChat = [];
+  const playerId = '12345678-1234-0000-ffff-1234567890ff';
   const operatorCommands = Buffer.from([
     0x10, 3,                                 // declare_commands, three nodes
     0, 1, 1,                                 // root with child 1
@@ -293,17 +358,25 @@ test('a Java 26.3 viewer can take and return control without reconnecting the bo
     0,                                       // root index
   ]);
   let gameSequence;
-  const { protocol, require263, port, errors } = await startJava263(t, client => {
+  const { protocol, require263, port, errors } = await startJava263(t, (client, { data, chunk, Vec3 }) => {
     joins.push(client);
+    chunk.setBlockStateId(new Vec3(1, 64, 1), data.blocksByName.oak_sign.defaultState);
     client.writeRaw(operatorCommands);
+    client.write('player_info', {
+      action: { add_player: true, update_listed: true },
+      data: [{ uuid: playerId, player: { name: 'OtherPlayer', properties: [] }, listed: 1 }],
+    });
     client.on('position', position => { receivedPositions.push(position); changes.emit('update'); });
+    client.on('held_item_slot', ({ slotId }) => { selectedSlots.push(slotId); changes.emit('update'); });
+    client.on('close_window', ({ windowId }) => { closedWindows.push(windowId); changes.emit('update'); });
+    client.on('chat_message', ({ message }) => { upstreamChat.push(message); changes.emit('update'); });
     client.on('block_dig', packet => {
       gameSequence = packet.sequence;
       client.write('acknowledge_player_digging', { sequenceId: gameSequence });
     });
   });
   const mineflayer = require('@wp2508/mineflayer');
-  const { createPlayerControl } = require('./player-control.cjs');
+  const { createPlayerControl, localControlPorts } = require('./player-control.cjs');
   const { nameToMcOfflineUUID } = require263('minecraft-protocol/src/datatypes/uuid');
   const ownerId = nameToMcOfflineUUID('TestOwner').replaceAll('-', '');
   const otherId = nameToMcOfflineUUID('NotTheOwner').replaceAll('-', '');
@@ -339,12 +412,13 @@ test('a Java 26.3 viewer can take and return control without reconnecting the bo
   t.after(() => bot.end());
   const initialCommands = once(bot._client, 'declare_commands', { signal: t.signal });
   let resumed = 0;
-  const relay = createPlayerControl(bot, {
-    accountUuid: ownerId,
+  const relayOptions = {
+    accountUuid: ownerId, serverKey: '["fixture.example",25565]',
     prepare: async () => () => { resumed++; },
     onStatus: status => { modeChanges.push(status); changes.emit('update'); },
     onError: error => { relayErrors.push(error); changes.emit('update'); },
-  });
+  };
+  const relay = createPlayerControl(bot, relayOptions);
   t.after(() => relay.close());
   await Promise.all([initialCommands, once(bot, 'spawn', { signal: t.signal })]);
   relay.start();
@@ -355,9 +429,12 @@ test('a Java 26.3 viewer can take and return control without reconnecting the bo
     }
   }
   await waitFor(() => modeChanges.at(-1)?.address);
-  const localPort = Number(modeChanges.at(-1).address.split(':')[1]);
+  const [localHost, localPortText] = modeChanges.at(-1).address.split(':');
+  const localPort = Number(localPortText);
+  assert.equal(localHost, '127.0.0.1');
+  assert.ok(localControlPorts(relayOptions.serverKey, ownerId).includes(localPort));
   const connect = uuid => protocol.createClient(worker.createBotOptions({
-    server: { host: '127.0.0.1', port: localPort, version: '26.3' },
+    server: { host: localHost, port: localPort, version: '26.3' },
     connection: {},
     account: { mode: 'microsoft', username: profiles.get(uuid), uuid, accessToken: `test-token-${uuid}` },
   }));
@@ -368,11 +445,21 @@ test('a Java 26.3 viewer can take and return control without reconnecting the bo
   const client = connect(ownerId);
   t.after(() => client.end());
   client.on('error', error => { relayErrors.push(error); changes.emit('update'); });
-  const handshake = [], receivedCommands = [];
+  const handshake = [], receivedCommands = [], displayNames = [], chat = [];
+  let listedPlayer;
   client.on('packet', (packet, { state, name }, _raw, fullBuffer) => {
     if (state === 'configuration') handshake.push({ name, packet });
     if (state === 'play' && name === 'declare_commands') {
       receivedCommands.push(fullBuffer);
+      changes.emit('update');
+    }
+    if (state === 'play' && name === 'player_info') {
+      if (packet.action.update_display_name) displayNames.push({ packet, fullBuffer });
+      if (packet.action.update_listed) listedPlayer = packet.data.find(entry => entry.uuid === playerId);
+      changes.emit('update');
+    }
+    if (state === 'play' && ['system_chat', 'profileless_chat', 'player_chat'].includes(name)) {
+      chat.push({ name, packet, fullBuffer });
       changes.emit('update');
     }
   });
@@ -392,28 +479,272 @@ test('a Java 26.3 viewer can take and return control without reconnecting the bo
   assert.deepEqual(handshake.slice(-3).map(({ name }) => name), ['feature_flags', 'tags', 'finish_configuration']);
   assert.deepEqual(handshake.at(-3).packet, fixtureFeatures);
   assert.deepEqual(handshake.at(-2).packet, fixtureTags);
+  assert.equal(listedPlayer.player.name, 'OtherPlayer');
+  assert.equal(listedPlayer.listed, 1);
+
+  const serializer = protocol.createSerializer({ version: '26.3', isServer: true, state: 'play' });
+  const { comp, list, string, simplify } = require263('prismarine-nbt');
+  const javaWave = Buffer.from('eda0bdedb18b', 'hex');
+  function javaPacket(name, params) {
+    const buffer = serializer.createPacketBuffer({ name, params });
+    // Java writes U+1F44B as two three-byte UTF-16 code units inside NBT.
+    for (let offset = buffer.indexOf('______'); offset !== -1; offset = buffer.indexOf('______', offset + 6)) {
+      javaWave.copy(buffer, offset);
+    }
+    return buffer;
+  }
+  const javaDisplayName = javaPacket('player_info', {
+    action: { update_display_name: true },
+    data: [{ uuid: playerId, displayName: string('______') }],
+  });
+  joins[0].writeRaw(javaDisplayName);
+  await waitFor(() => displayNames.length === 1);
+  assert.deepEqual(displayNames[0].fullBuffer, javaDisplayName);
+  assert.equal(displayNames[0].packet.data[0].displayName.value, '\u{1f44b}');
+
+  const style = comp({
+    text: string('[+] ______'), color: string('#40bf80'),
+    hover_event: comp({ action: string('show_text'), value: string('Details') }),
+    click_event: comp({ action: string('suggest_command'), command: string('/msg OtherPlayer ') }),
+  });
+  const systemChat = javaPacket('system_chat', { content: style, isActionBar: false });
+  const actionBar = javaPacket('system_chat', { content: style, isActionBar: true });
+  const profilelessChat = javaPacket('profileless_chat', {
+    message: style, name: string('OtherPlayer'), type: { chatType: 0 },
+  });
+  await waitFor(() => chat.at(-1)?.packet.content?.value.startsWith?.('.take'));
+  const beforeCameraChat = chat.length;
+  for (const packet of [systemChat, actionBar, profilelessChat]) joins[0].writeRaw(packet);
+  await waitFor(() => chat.length >= beforeCameraChat + 3);
+  assert.deepEqual(chat.slice(beforeCameraChat).map(entry => entry.fullBuffer), [systemChat, actionBar, profilelessChat]);
+  assert.equal(chat.at(-2).packet.isActionBar, true);
+
+  const sign = javaPacket('tile_entity_data', {
+    location: { x: 1, y: 64, z: 1 }, action: 7,
+    nbtData: comp({ front_text: comp({ messages: list(string(['______', '', '', ''])) }) }),
+  });
+  const overlays = [
+    ['tile_entity_data', sign],
+    ['set_title_text', javaPacket('set_title_text', { text: style })],
+    ['scoreboard_objective', javaPacket('scoreboard_objective', { name: 'fixture', action: 0, displayText: style, type: 0 })],
+    ['boss_bar', javaPacket('boss_bar', { entityUUID: playerId, action: 0, title: style, health: 1, color: 1, dividers: 0, flags: 0 })],
+  ];
+  for (const [name, packet] of overlays) {
+    const received = once(client, `raw.${name}`, { signal: t.signal });
+    joins[0].writeRaw(packet);
+    assert.deepEqual((await received)[0], packet);
+  }
+  const Item = require263('prismarine-item')(bot.registry);
+  const equipmentEntityId = 260;
+  const equipmentHead = {
+    slot: 5,
+    item: {
+      ...Item.toNotch(new Item(bot.registry.itemsByName.stone.id, 1)),
+      addedComponentCount: 1, components: [{ type: 'custom_name', data: string('______abc') }],
+    },
+  };
+  const emptyHand = { slot: 0, item: Item.toNotch(null) };
+  const filledHand = { slot: 0, item: Item.toNotch(new Item(bot.registry.itemsByName.stone.id, 1)) };
+  const equipmentPacket = equipments => javaPacket('entity_equipment', { entityId: equipmentEntityId, equipments });
+  const multiSlot = equipmentPacket([emptyHand, equipmentHead]);
+  const equipmentId = multiSlot[0];
+  function watchEquipment(client) {
+    const events = new EventEmitter();
+    t.after(client.addPacketBodyObserver((packet, state) => {
+      // The parsed-packet event has already lost the continuation bits.
+      if (state === 'play' && packet[0] === equipmentId) events.emit('equipment', packet);
+    }));
+    return events;
+  }
+  const equipment = watchEquipment(client);
+  const spawned = once(client, 'spawn_entity', { signal: t.signal });
+  joins[0].write('spawn_entity', {
+    entityId: equipmentEntityId, objectUUID: '12345678-0000-0000-ffff-123456789000',
+    type: bot.registry.entitiesByName.armor_stand.id, x: 2, y: 64, z: 2,
+    velocity: { x: 0, y: 0, z: 0 }, pitch: 0, yaw: 0, headPitch: 0, objectData: 0,
+  });
+  await spawned;
+  assert.equal(multiSlot[3], 0x80);
+  assert.equal(multiSlot.length - 5, 18);
+  const receivedTogether = once(equipment, 'equipment', { signal: t.signal });
+  const delimiter = serializer.createPacketBuffer({ name: 'bundle_delimiter', params: {} });
+  for (const packet of [delimiter, multiSlot, delimiter]) joins[0].writeRaw(packet);
+  assert.deepEqual((await receivedTogether)[0], multiSlot);
+  const receivedHand = once(equipment, 'equipment', { signal: t.signal });
+  const handUpdate = equipmentPacket([filledHand]);
+  joins[0].writeRaw(handUpdate);
+  assert.deepEqual((await receivedHand)[0], handUpdate);
+
+  const inventoryLoaded = once(bot._client, 'window_items', { signal: t.signal });
+  const items = Array.from({ length: 46 }, () => Item.toNotch(null));
+  const stone = Item.toNotch(new Item(bot.registry.itemsByName.stone.id, 4));
+  items[36] = { ...stone, addedComponentCount: 1, components: [{ type: 'custom_name', data: style }] };
+  const axe = new Item(bot.registry.itemsByName.iron_axe.id, 1);
+  items[37] = Item.toNotch(axe);
+  items[45] = Item.toNotch(new Item(bot.registry.itemsByName.shield.id, 1));
+  items[5] = Item.toNotch(new Item(bot.registry.itemsByName.iron_helmet.id, 1));
+  joins[0].writeRaw(javaPacket('window_items', { windowId: 0, stateId: 4, items, carriedItem: Item.toNotch(null) }));
+  await inventoryLoaded;
+
   const flags = { onGround: true, hasHorizontalCollision: false };
+  const visibleGear = [];
+  client.on('entity_equipment', packet => {
+    if (packet.entityId === 0x40000000) { visibleGear.push(packet.equipments); changes.emit('update'); }
+  });
+  joins[0].write('held_item_slot', { slot: 1 });
+  await waitFor(() => visibleGear.at(-1)?.[0].item.itemId === axe.type);
+  assert.equal(visibleGear.at(-1)[1].item.itemId, bot.registry.itemsByName.shield.id);
+  assert.equal(visibleGear.at(-1)[5].item.itemId, bot.registry.itemsByName.iron_helmet.id);
+  joins[0].write('held_item_slot', { slot: 0 });
+  await waitFor(() => visibleGear.at(-1)?.[0].item.itemId === stone.itemId);
+
+  const relativeTurn = once(client, 'entity_move_look', { signal: t.signal });
+  const headTurn = once(client, 'entity_head_rotation', { signal: t.signal });
+  bot._client.write('position_look', { x: 1.5, y: 64, z: 0.5, yaw: 45, pitch: 0, flags });
+  const [avatarMovement] = await relativeTurn;
+  assert.equal(avatarMovement.entityId, 0x40000000);
+  assert.equal(avatarMovement.delta.dX, 1);
+  assert.equal(avatarMovement.yaw, 32);
+  assert.deepEqual((await headTurn)[0], { entityId: 0x40000000, headYaw: 32 });
+  const swing = once(client, 'animation', { signal: t.signal });
+  bot.swingArm('right', true, true);
+  assert.deepEqual((await swing)[0], { entityId: 0x40000000, animation: 0 });
+
+  const pickup = { collectedEntityId: 261, collectorEntityId: bot.entity.id, pickupItemCount: 2 };
+  const cameraPickup = once(client, 'collect', { signal: t.signal });
+  joins[0].write('collect', pickup);
+  assert.deepEqual((await cameraPickup)[0], { ...pickup, collectorEntityId: 0x40000000 });
+  const otherPickup = once(client, 'collect', { signal: t.signal });
+  joins[0].write('collect', { ...pickup, collectorEntityId: equipmentEntityId });
+  assert.deepEqual((await otherPickup)[0], { ...pickup, collectorEntityId: equipmentEntityId });
+  const hurt = once(client, 'hurt_animation', { signal: t.signal });
+  joins[0].write('hurt_animation', { entityId: bot.entity.id, yaw: 20 });
+  assert.deepEqual((await hurt)[0], { entityId: 0x40000000, yaw: 20 });
+  const damage = { entityId: bot.entity.id, sourceTypeId: 0, sourceCauseId: equipmentEntityId + 1, sourceDirectId: 0 };
+  const cameraDamage = once(client, 'damage_event', { signal: t.signal });
+  joins[0].write('damage_event', damage);
+  assert.deepEqual((await cameraDamage)[0], { ...damage, entityId: 0x40000000, sourcePosition: undefined });
+  const permissions = { entityId: bot.entity.id, entityStatus: 27 };
+  const cameraPermissions = once(client, 'entity_status', { signal: t.signal });
+  joins[0].write('entity_status', permissions);
+  assert.deepEqual((await cameraPermissions)[0], permissions);
+
+  const location = { x: 0, y: 63, z: 0 };
+  const breakStages = [];
+  const recordCrack = packet => { breakStages.push(packet); changes.emit('update'); };
+  client.on('block_break_animation', recordCrack);
+  bot._client.write('block_dig', { status: 0, location, face: 1, sequence: 0 });
+  await waitFor(() => breakStages.some(({ destroyStage }) => destroyStage > 0));
+  assert.deepEqual(breakStages[0], { entityId: 0x40000000, location, destroyStage: 0 });
+  bot._client.write('block_dig', { status: 2, location, face: 1, sequence: 0 });
+  await waitFor(() => breakStages.at(-1)?.destroyStage === -1);
+  assert.deepEqual(breakStages.at(-1), { entityId: 0x40000000, location, destroyStage: -1 });
+  bot._client.write('block_dig', { status: 0, location, face: 1, sequence: 0 });
+  await waitFor(() => breakStages.at(-1)?.destroyStage === 0);
+  joins[0].write('block_break_animation', { entityId: bot.entity.id, location, destroyStage: 8 });
+  await waitFor(() => breakStages.at(-1)?.destroyStage === 8);
+  joins[0].write('block_change', { location, type: 0 });
+  await waitFor(() => breakStages.at(-1)?.destroyStage === -1);
+  client.off('block_break_animation', recordCrack);
+
   client.write('position', { x: 12, y: 64, z: 0.5, flags });
+  client.write('held_item_slot', { slotId: 2 });
   client.chat('.take');
   await waitFor(() => modeChanges.at(-1).mode === 'player' && teleports > 1 && inventory);
+  await waitFor(() => chat.at(-1)?.packet.content?.value.startsWith?.('Вы управляете'));
+  const playerPickup = once(client, 'collect', { signal: t.signal });
+  joins[0].write('collect', pickup);
+  assert.deepEqual((await playerPickup)[0], pickup);
+  const beforePlayerChat = chat.length;
+  const playerChat = {
+    globalIndex: 35, senderUuid: playerId, index: 10, signature: Buffer.alloc(256, 4),
+    previousMessages: [], plainMessage: 'secret', timestamp: BigInt(Date.now()), salt: 0n,
+    unsignedChatContent: style, type: { chatType: 2 },
+    networkName: comp({ text: string('OtherPlayer ______'), color: string('gold') }),
+    networkTargetName: string('TestOwner'), filterType: 0,
+  };
+  joins[0].writeRaw(javaPacket('player_chat', playerChat));
+  joins[0].writeRaw(javaPacket('player_chat', { ...playerChat, globalIndex: 36, filterType: 1 }));
+  joins[0].writeRaw(javaPacket('player_chat', { ...playerChat, globalIndex: 37, filterType: 2, filterTypeMask: [3n] }));
+  joins[0].writeRaw(systemChat);
+  await waitFor(() => chat.at(-1)?.fullBuffer.equals(systemChat));
+  const [styledPlayer, filteredPlayer, lastChat] = chat.slice(beforePlayerChat);
+  assert.deepEqual(chat.slice(beforePlayerChat).map(entry => entry.name), ['profileless_chat', 'profileless_chat', 'system_chat']);
+  assert.ok(styledPlayer.fullBuffer.includes(javaWave));
+  assert.deepEqual(simplify(styledPlayer.packet.message), {
+    ...simplify(style), text: '[+] \u{1f44b}',
+  });
+  assert.deepEqual(simplify(styledPlayer.packet.name), { text: 'OtherPlayer \u{1f44b}', color: 'gold' });
+  assert.deepEqual(styledPlayer.packet.type, { chatType: 2 });
+  assert.equal(simplify(styledPlayer.packet.target), 'TestOwner');
+  assert.equal(simplify(filteredPlayer.packet.message), '##cret');
+  assert.deepEqual(lastChat.fullBuffer, systemChat);
+  client.chat('Hello from the local viewer');
+  await waitFor(() => upstreamChat.length > 0);
+  assert.deepEqual(upstreamChat, ['Hello from the local viewer']);
+
+  const clientSerializer = protocol.createSerializer({ version: '26.3', state: 'play' });
+  const creativeItem = clientSerializer.createPacketBuffer({ name: 'set_creative_slot', params: {
+    slot: 36, item: {
+      itemCount: 1, itemId: bot.registry.itemsByName.stone.id, addedComponentCount: 1, removedComponentCount: 0,
+      components: [{ type: 'custom_name', data: Buffer.concat([Buffer.from([8, 0, javaWave.length]), javaWave]) }],
+      removeComponents: [],
+    },
+  } });
+  const creativeGameMode = once(client, 'game_state_change', { signal: t.signal });
+  joins[0].write('game_state_change', { reason: 'change_game_mode', gameMode: 1 });
+  await creativeGameMode;
+  const upstreamItem = once(joins[0], 'raw.set_creative_slot', { signal: t.signal });
+  client.writeRaw(creativeItem);
+  assert.deepEqual((await upstreamItem)[0], creativeItem);
+
   joins[0].writeRaw(operatorCommands);
   await waitFor(() => receivedCommands.length === 2);
   assert.deepEqual(receivedCommands[1], operatorCommands);
-  assert.equal(inventory.stateId, 3);
+  assert.equal(inventory.stateId, 4);
   assert.equal(inventory.items[36].itemCount, 4);
+  assert.deepEqual(simplify(inventory.items[36].components[0].data), { ...simplify(style), text: '[+] \u{1f44b}' });
   client.write('position', { x: 3, y: 64, z: 0.5, flags });
   await waitFor(() => receivedPositions.some(position => position.x === 3));
   assert.equal(bot.entity.position.x, 3);
   assert.equal(receivedPositions.some(position => position.x === 12), false);
+  client.write('held_item_slot', { slotId: 4 });
+  await waitFor(() => selectedSlots.includes(4));
+  assert.equal(bot.quickBarSlot, 4);
   const { getNextSequence } = require263('./lib/interaction_sequence.js');
   const previousSequence = getNextSequence(bot);
   client.write('block_dig', { status: 0, location: { x: 2, y: 63, z: 0 }, face: 1, sequence: 1 });
   await waitFor(() => localSequence !== undefined);
   assert.equal(gameSequence, previousSequence + 1);
   assert.equal(localSequence, 1);
-  client.chat('.bot');
+
+  async function openChest(id) {
+    const opened = once(bot, 'windowOpen', { signal: t.signal });
+    const packet = javaPacket('open_window', { windowId: id, inventoryType: 0, windowTitle: style });
+    const rendered = once(client, 'raw.open_window', { signal: t.signal });
+    joins[0].writeRaw(packet);
+    joins[0].write('window_items', {
+      windowId: id, stateId: 1, items: Array.from({ length: 45 }, () => Item.toNotch(null)), carriedItem: Item.toNotch(null),
+    });
+    await opened;
+    assert.deepEqual((await rendered)[0], packet);
+  }
+  await openChest(7);
+  assert.equal(bot.currentWindow.id, 7);
+  client.write('close_window', { windowId: 7 });
+  await waitFor(() => closedWindows.includes(7));
+  assert.equal(bot.currentWindow, null);
+
+  await openChest(8);
+  const closedInViewer = once(client, 'close_window', { signal: t.signal });
+  await relay.switchMode('bot');
+  assert.equal((await closedInViewer)[0].windowId, 8);
   await waitFor(() => modeChanges.at(-1).mode === 'camera');
+  await waitFor(() => closedWindows.includes(8));
   assert.equal(resumed, 1);
+  assert.equal(bot.quickBarSlot, 4);
+  assert.deepEqual(selectedSlots.filter(slot => slot === 2 || slot === 4), [4]);
+  assert.deepEqual(closedWindows, [7, 8]);
   client.chat('.camera');
   await waitFor(() => teleports > 2);
   client.chat('.take');
@@ -421,10 +752,143 @@ test('a Java 26.3 viewer can take and return control without reconnecting the bo
   client.end();
   await waitFor(() => modeChanges.at(-1).mode === 'bot');
   assert.equal(resumed, 2);
+
+  const rejoined = connect(ownerId);
+  t.after(() => rejoined.end());
+  const restoredEquipment = once(watchEquipment(rejoined), 'equipment', { signal: t.signal });
+  rejoined.on('error', error => { relayErrors.push(error); changes.emit('update'); });
+  rejoined.on('position', packet => rejoined.write('teleport_confirm', packet));
+  const restoredSign = await once(rejoined, 'raw.tile_entity_data', { signal: t.signal });
+  assert.deepEqual(restoredSign[0], sign);
+  assert.deepEqual((await restoredEquipment)[0], equipmentPacket([filledHand, equipmentHead]));
+  await waitFor(() => modeChanges.at(-1).mode === 'camera');
+  await relay.switchMode('take');
+  const { loginPacket } = require263('minecraft-data')('26.3');
+  const dimensions = loginPacket.dimensionCodec['minecraft:dimension_type'].entries;
+  const Chunk = require263('prismarine-chunk')('26.3');
+  const upstreamClient = joins[0];
+  const playerPosition = x => ({ x, y: 64, z: 0.5, flags });
+  const unexpectedPosition = -1000;
+  function loadWorld(worldState, x, teleportId) {
+    const shape = simplify(dimensions[worldState.dimension].value);
+    const column = new Chunk({ minY: shape.min_y, worldHeight: shape.height });
+    upstreamClient.write('position', { ...playerPosition(x), yaw: 90, pitch: 0, flags: 0, teleportId, dx: 0, dy: 0, dz: 0 });
+    upstreamClient.write('update_view_position', { chunkX: Math.floor(x / 16), chunkZ: 0 });
+    upstreamClient.write('game_state_change', { reason: 'level_chunks_load_start', gameMode: 0 });
+    upstreamClient.write('chunk_batch_start', {});
+    upstreamClient.write('map_chunk', {
+      x: Math.floor(x / 16), z: 0, heightmaps: [], chunkData: column.dump(), blockEntities: [],
+      skyLightMask: Buffer.alloc(0), blockLightMask: Buffer.alloc(0),
+      emptySkyLightMask: Buffer.alloc(0), emptyBlockLightMask: Buffer.alloc(0), skyLight: [], blockLight: [],
+    });
+    upstreamClient.write('chunk_batch_finished', { batchSize: 1 });
+  }
+  async function verifyMovement(x) {
+    rejoined.write('position', playerPosition(x));
+    await waitFor(() => receivedPositions.some(position => position.x === x));
+    assert.equal(receivedPositions.some(position => position.x === unexpectedPosition), false);
+    assert.equal(rejoined.state, 'play');
+    assert.equal(upstreamClient.state, 'play');
+    assert.equal(modeChanges.at(-1).mode, 'player');
+  }
+
+  for (const [index, [name, dimension]] of [
+    ['minecraft:the_nether', 3], ['minecraft:the_end', 2], ['minecraft:overworld', 0], ['fixture:market', 0],
+  ].entries()) {
+    if (name === 'minecraft:overworld') {
+      const credits = once(rejoined, 'game_state_change', { signal: t.signal });
+      upstreamClient.write('game_state_change', { reason: 'win_game', gameMode: 0 });
+      assert.equal((await credits)[0].reason, 'win_game');
+      const exitCredits = once(upstreamClient, 'client_command', { signal: t.signal });
+      rejoined.write('client_command', { actionId: 0 });
+      assert.equal((await exitCredits)[0].actionId, 0);
+    }
+    const worldState = { ...loginPacket.worldState, name, dimension };
+    const respawn = once(rejoined, 'respawn', { signal: t.signal });
+    upstreamClient.write('respawn', { worldState, copyMetadata: 3 });
+    assert.equal((await respawn)[0].worldState.name, name);
+    rejoined.write('position', playerPosition(unexpectedPosition));
+    const x = 32 + index * 16;
+    const correction = once(rejoined, 'position', { signal: t.signal });
+    const batch = once(rejoined, 'chunk_batch_finished', { signal: t.signal });
+    loadWorld(worldState, x, index + 2);
+    assert.equal((await correction)[0].x, x);
+    assert.equal((await batch)[0].batchSize, 1);
+    await verifyMovement(x + 1);
+  }
+  assert.equal(resumed, 2);
+
+  await relay.switchMode('bot');
+  assert.equal(resumed, 3);
+  const automaticExit = once(upstreamClient, 'client_command', { signal: t.signal });
+  upstreamClient.write('game_state_change', { reason: 'win_game', gameMode: 0 });
+  assert.equal((await automaticExit)[0].actionId, 0);
+  const cameraRespawn = once(rejoined, 'respawn', { signal: t.signal });
+  const cameraPosition = once(rejoined, 'position', { signal: t.signal });
+  const cameraAvatar = once(rejoined, 'spawn_entity', { signal: t.signal });
+  upstreamClient.write('respawn', { worldState: loginPacket.worldState, copyMetadata: 3 });
+  loadWorld(loginPacket.worldState, 100, 6);
+  assert.equal((await cameraRespawn)[0].worldState.gamemode, 'spectator');
+  assert.equal((await cameraPosition)[0].x, 100);
+  assert.equal((await cameraAvatar)[0].entityId, 0x40000000);
+  const takePosition = once(rejoined, 'position', { signal: t.signal });
+  await relay.switchMode('take');
+  await takePosition;
+
+  // Allow the upstream backend to finish before the local client acknowledges
+  // either phase. The relay must queue each phase in order on the same socket.
+  const delayedAcks = new Map();
+  const write = rejoined.write.bind(rejoined);
+  rejoined.write = (name, params) => {
+    if (name === 'configuration_acknowledged' || name === 'finish_configuration') {
+      const packet = rejoined.serializer.createPacketBuffer({ name, params });
+      delayedAcks.set(name, () => rejoined.writeRaw(packet));
+      changes.emit('update');
+    } else {
+      write(name, params);
+    }
+  };
+  const worldLogin = once(rejoined, 'login', { signal: t.signal });
+  const serverCorrection = once(rejoined, 'position', { signal: t.signal });
+  const serverBatch = once(rejoined, 'chunk_batch_finished', { signal: t.signal });
+  const configurationFeatures = once(rejoined, 'feature_flags', { signal: t.signal });
+  upstreamClient.once('configuration_acknowledged', () => { upstreamClient.state = 'configuration'; });
+  const acknowledged = once(upstreamClient, 'configuration_acknowledged', { signal: t.signal });
+  upstreamClient.write('start_configuration', {});
+  await acknowledged;
+  for (const registry of Object.values(loginPacket.dimensionCodec)) upstreamClient.write('registry_data', registry);
+  upstreamClient.once('finish_configuration', () => { upstreamClient.state = 'play'; });
+  const configured = once(upstreamClient, 'finish_configuration', { signal: t.signal });
+  // The fixture's finish writer also sends the feature flags and tags.
+  upstreamClient.write('finish_configuration', {});
+  await configured;
+  const targetWorld = { ...loginPacket.worldState, name: 'fixture:backend' };
+  upstreamClient.write('login', { ...loginPacket, entityId: 42, onlineMode: false, worldState: targetWorld });
+  loadWorld(targetWorld, 160, 7);
+  await waitFor(() => delayedAcks.has('configuration_acknowledged'));
+  delayedAcks.get('configuration_acknowledged')();
+  assert.deepEqual((await configurationFeatures)[0], fixtureFeatures);
+  await waitFor(() => delayedAcks.has('finish_configuration'));
+  await assert.rejects(relay.switchMode('bot'), /Дождитесь загрузки мира/);
+  delayedAcks.get('finish_configuration')();
+  const [newLogin] = await worldLogin;
+  assert.equal(newLogin.entityId, 42);
+  assert.equal(newLogin.worldState.name, targetWorld.name);
+  assert.equal(newLogin.worldState.gamemode, targetWorld.gamemode);
+  assert.equal((await serverCorrection)[0].x, 160);
+  assert.equal((await serverBatch)[0].batchSize, 1);
+  await verifyMovement(161);
+  assert.equal(resumed, 3);
   assert.equal(joins.length, 1);
-  assert.equal(joins[0].state, 'play');
   assert.deepEqual(errors, []);
   assert.deepEqual(relayErrors, []);
+
+  relay.close();
+  const restarted = createPlayerControl(bot, relayOptions);
+  t.after(() => restarted.close());
+  restarted.start();
+  await waitFor(() => modeChanges.at(-1)?.address);
+  assert.equal(modeChanges.at(-1).address, `${localHost}:${localPort}`);
 });
 
 test('launcher Fabric adapter opens a mod menu and restores tables on disconnect', { timeout: 15000 }, async t => {

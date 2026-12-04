@@ -69,9 +69,14 @@ export const debug = (bot: Bot | undefined, ...args: any[]): void => {
   console.trace(...args)
 }
 
-export const getScaffoldCount = (bot: Bot): number => {
+export const getScaffoldItems = (bot: Bot) => {
   if (!BlockInfo.initialized) throw new Error('BlockInfo not initialized')
-  const amt = bot.inventory.items().reduce((acc, item) => (BlockInfo.scaffoldingBlockItems.has(item.type) ? item.count + acc : acc), 0)
+  const items = bot.inventory.items()
+  return bot.pathfinder?.scaffoldItems?.(items) ?? items.filter(item => BlockInfo.scaffoldingBlockItems.has(item.type))
+}
+
+export const getScaffoldCount = (bot: Bot): number => {
+  const amt = getScaffoldItems(bot).reduce((acc, item) => item.count + acc, 0)
   if (bot.game.gameMode === 'creative') {
     return amt > 0 ? Infinity : 0
   }

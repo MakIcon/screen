@@ -177,6 +177,8 @@ export class ThePathfinder {
   movements: ExecutorMap
   defaultMoveSettings: MovementOptions
   pathfinderSettings: PathfinderOptions
+  handlesDigTool?: () => boolean
+  scaffoldItems?: (items: ReturnType<Bot['inventory']['items']>) => ReturnType<Bot['inventory']['items']> | undefined
   private readonly optimizerRegistry: OptimizationRegistry
 
   private executeTask: Task<void, void> = Task.createDoneTask()

@@ -52,6 +52,38 @@ test("trees take a team up to their size; a forced claim adds only one helper", 
   assert.equal(claim("d", true).key, null);
 });
 
+test("a spiral reserves its complete trunk across crew cells and releases it together", () => {
+  let time = 0;
+  const hub = createHub({ now: () => time });
+  const first = at(3, 64, 0), second = at(4, 65, 0), other = at(7, 64, 0);
+  const target = (name, positions, all = false) => hub.handle(name, "target", { dim: "overworld", positions, all });
+  assert.deepEqual(target("helper", [second]).pos, second);
+  assert.equal(target("logger", [first, second], true).pos, null, "a conflicting reservation grants no partial trunk");
+  assert.deepEqual(target("helper", [first]).pos, first);
+  target("helper", []);
+  assert.equal(target("logger", [first, second], true).all, true);
+  time = 25000;
+  hub.handle("logger", "beat", { dim: "overworld", target: first, keepTargets: true });
+  time = 35000;
+  assert.deepEqual(target("helper", [second, other]).pos, other, "the heartbeat renews the whole trunk");
+  target("logger", []);
+  assert.deepEqual(target("helper", [second]).pos, second);
+});
+
+test("a wooden bridge is protected only while its owner's temporary supports are present in that dimension", () => {
+  const hub = createHub();
+  const bridge = at(3, 68, 0), branch = at(6, 70, 0);
+  const beat = (name, dim, forestSupports = []) => hub.handle(name, "beat", { dim, forestSupports });
+  const target = (dim) => hub.handle("helper", "target", { dim, positions: [bridge, branch] }).pos;
+  beat("logger", "overworld", ["3,68,0"]);
+  assert.deepEqual(beat("helper", "overworld").forestSupports, ["3,68,0"]);
+  assert.deepEqual(target("overworld"), branch);
+  assert.deepEqual(target("the_nether"), bridge);
+  beat("logger", "overworld");
+  assert.deepEqual(beat("helper", "overworld").forestSupports, []);
+  assert.deepEqual(target("overworld"), bridge);
+});
+
 test("scouting sends bots in different directions and skips scanned chunks", () => {
   const hub = createHub();
   const start = at(0, 64, 0);

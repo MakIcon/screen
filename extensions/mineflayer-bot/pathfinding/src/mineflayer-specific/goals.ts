@@ -477,10 +477,12 @@ export class GoalMineBlock extends GoalLookAt {
 
     // could technically use BreakHandler, but won't bother for now.
 
-    const item = bot.pathingUtil.bestHarvestingTool(this.block)
-    if (item != null) await bot.equip(item, 'hand')
-    else await bot.unequip('hand')
-    bot.updateHeldItem()
+    if (!bot.pathfinder.handlesDigTool?.()) {
+      const item = bot.pathingUtil.bestHarvestingTool(this.block)
+      if (item != null) await bot.equip(item, 'hand')
+      else await bot.unequip('hand')
+      bot.updateHeldItem()
+    }
 
     await bot.dig(this.block, 'ignore', 'raycast') // already looking, comply with anticheat.
   }

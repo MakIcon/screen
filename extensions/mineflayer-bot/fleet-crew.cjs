@@ -241,6 +241,14 @@ function createHub({ now = Date.now } = {}) {
     entry.at = now();
     return entry;
   }
+  function forestSupports(except, dim) {
+    const supports = new Set();
+    for (const entry of members.values()) {
+      if (entry.name === except || entry.dim !== dim || entry.forestSupportDim !== dim) continue;
+      for (const key of entry.forestSupports) supports.add(key);
+    }
+    return supports;
+  }
   function owners(claim, except) {
     let count = 0;
     for (const [name, until] of claim.owners) if (until > now() && name !== except) count++;
@@ -417,11 +425,15 @@ function createHub({ now = Date.now } = {}) {
     target(name, input = {}) {
       const dim = String(input.dim || "");
       const choices = (Array.isArray(input.positions) ? input.positions : []).filter(finite).slice(0, 256);
-      const chosen = choices.find(pos => ![...targets].some(([owner, held]) =>
-        owner !== name && held.dim === dim && held.until > now() && hypot3(held, pos) < 0.1));
+      const heldByOthers = [...targets].filter(([owner, held]) => owner !== name && held.dim === dim && held.until > now());
+      const supports = forestSupports(name, dim);
+      const free = pos => !supports.has(`${pos.x},${pos.y},${pos.z}`) &&
+        !heldByOthers.some(([, held]) => held.positions.some(other => hypot3(other, pos) < 0.1));
+      const chosen = input.all ? (choices.every(free) ? choices[0] : null) : choices.find(free);
       if (!chosen) { targets.delete(name); return { pos: null }; }
-      targets.set(name, { ...point(chosen), dim, until: now() + SITE_TTL });
-      return { pos: point(chosen) };
+      const positions = input.all ? choices.map(point) : [point(chosen)];
+      targets.set(name, { positions, dim, until: now() + SITE_TTL, all: Boolean(input.all) });
+      return { pos: point(chosen), ...(input.all && { all: true }) };
     },
     traffic(name, input = {}) {
       const dim = String(input.dim || "");
@@ -501,7 +513,12 @@ function createHub({ now = Date.now } = {}) {
       if (finite(input.pos)) entry.pos = point(input.pos);
       entry.dim = String(input.dim || "");
       entry.scope = input.scope || null;
-      if (finite(input.target)) targets.set(name, { ...point(input.target), dim: entry.dim, until: now() + SITE_TTL });
+      entry.forestSupports = (Array.isArray(input.forestSupports) ? input.forestSupports : []).slice(0, 256)
+        .filter(key => typeof key === "string" && /^-?\d+,-?\d+,-?\d+$/.test(key));
+      entry.forestSupportDim = entry.dim;
+      const batch = targets.get(name);
+      if (input.keepTargets && batch?.all && batch.dim === entry.dim && batch.until > now()) batch.until = now() + SITE_TTL;
+      else if (finite(input.target)) targets.set(name, { positions: [point(input.target)], dim: entry.dim, until: now() + SITE_TTL });
       else targets.delete(name);
       const held = Array.isArray(input.held) ? input.held.slice(0, 4) : [];
       const keep = new Set();
@@ -559,7 +576,8 @@ function createHub({ now = Date.now } = {}) {
           seen = floor.seq;
         }
       if (added.length < MAX_FLOORS_PER_REPLY) seen = floorSeq;
-      return { members: members.size, crew, floors: added, floorSeq: seen, floorEpoch: epoch };
+      return { members: members.size, crew, floors: added, floorSeq: seen, floorEpoch: epoch,
+        forestSupports: [...forestSupports(name, entry.dim)] };
     },
     claim(name, input = {}) {
       const entry = member(name);

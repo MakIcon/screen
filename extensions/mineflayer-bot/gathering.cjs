@@ -22,6 +22,18 @@ const { containerClick: warehouseClick, activateContainer, blockingPlayers, leav
 const SAPLING_SOIL = new Set([
   "dirt", "grass_block", "podzol", "coarse_dirt", "rooted_dirt", "mud", "moss_block", "pale_moss_block",
 ]);
+const WIDE_TRUNKS = new Set(["spruce_log", "jungle_log", "dark_oak_log", "pale_oak_log"]);
+const CORNERS = [[0, 0], [1, 0], [1, 1], [0, 1]];
+const fullSupport = (block) => block?.shapes?.some(([x1, y1, z1, x2, y2, z2]) =>
+  x1 === 0 && y1 === 0 && z1 === 0 && x2 === 1 && y2 === 1 && z2 === 1) &&
+  !plan.FLUIDS.has(block.name) && block.name !== "magma_block" && !block.getProperties?.().waterlogged;
+const spiralGround = block => fullSupport(block) && !plan.isWood(block.name) && !plan.isLeaves(block.name) &&
+  !plan.PROTECTED.test(block.name);
+const forestVine = block => block?.name === "vine";
+const forestFoliage = name => name === "vine" || plan.isLeaves(name || "");
+const openSpiralCell = block => block?.boundingBox === "empty" && !forestVine(block) && !plan.FLUIDS.has(block.name) &&
+  !block.getProperties?.().waterlogged && !/fire|berry_bush|powder_snow|cobweb/.test(block.name);
+const VINE_SIDES = { east: [1, 0, 0], west: [-1, 0, 0], up: [0, 1, 0], south: [0, 0, 1], north: [0, 0, -1] };
 function saplingFor(registry, log) {
   const match = /^(oak|spruce|birch|jungle|acacia|dark_oak|cherry|pale_oak|mangrove)_log$/.exec(log);
   if (!match) return null;
@@ -53,6 +65,7 @@ const FOREST_STALL_MS = 4000;
 const PICKUP_SETTLE_MS = 750;
 const NO_SPRINT = { allowSprinting: false, allowJumpSprint: false, allowLowCeilingJumps: false };
 const FOREST_WALK = { ...NO_SPRINT, allowParkour: false };
+const CARDINAL = [[1, 0], [-1, 0], [0, 1], [0, -1]];
 const ESCAPE_TERRAIN = new Set([
   "sand", "red_sand", "sandstone", "red_sandstone", "gravel", "dirt", "grass_block", "coarse_dirt",
   "stone", "deepslate", "tuff", "andesite", "diorite", "granite", "clay", "terracotta", "netherrack",
@@ -157,6 +170,7 @@ function createGatheringController(bot, options = {}, hooks = {}) {
   let deliveryContext = null;
   let storageInspectionPaused = false;
   let storageWalking = false;
+  let forestPlacing = false;
   let depositDetail = "";
   let storageTurn = null;
   let cachedStorageGroups = null, cachedChest = null, cachedStoragePositions = [];
@@ -193,6 +207,7 @@ function createGatheringController(bot, options = {}, hooks = {}) {
   // own floors waiting to be shared. Nobody digs a floor out of a tunnel or a
   // staircase that another bot needs for its way back.
   const sharedFloors = new Set();
+  let sharedForestSupports = new Set();
   const floorOutbox = [];
   let floorCursor = { seq: 0, epoch: "", dim: "" };
   let playerSupports = { at: -Infinity, keys: new Set() };
@@ -218,27 +233,47 @@ function createGatheringController(bot, options = {}, hooks = {}) {
     if (!crew || !block) return null;
     const key = plan.key(block.position);
     if (sharedFloors.has(key)) return "Пол прохода другого бота";
+    if (sharedForestSupports.has(key)) return "Временная опора другого бота";
     if (underPlayer(key)) return "На блоке стоит другой бот";
     return null;
   }
   function matchesTarget(block) {
-    return plan.matches(task, block) &&
+    const spiral = task.forestSpiral;
+    const inSpiral = spiral && block && task.names.includes(block.name) && withinSpiralWork(spiral, block);
+    return (plan.matches(task, block) || inSpiral) &&
+      !(task.kind === "forest" && (forestSupport(block) || sharedForestSupports.has(plan.key(block.position)))) &&
       !(torchSites.has(plan.key(block.position)) && /^(wall_)?torch$/.test(block.name));
   }
-  function trackDig(block) {
+  function forestSupport(block) {
+    return block && task.scaffolds.get(plan.key(block.position)) === block.type;
+  }
+  function forestMaterial(item) {
+    return task.forestWood?.has(item.name) && bot.registry.blocksByName[item.name];
+  }
+  function forestScaffoldItems(items) {
+    const wood = items.filter(item => item.count > 0 && forestMaterial(item));
+    return [...wood, ...items.filter(item => item.count > 0 && plan.SCAFFOLD_ITEMS.has(item.name))];
+  }
+  const forestPlacementItems = items => forestPlacing ? forestScaffoldItems(items) : undefined;
+  function trackDig(block, temporary = false) {
     lastBlock = block.position.clone();
     task.digSites ||= new Map();
     for (const [key, site] of task.digSites)
       if (now() - site.time > 5000) task.digSites.delete(key);
-    task.digSites.set(plan.key(block.position), { position: lastBlock, time: now() });
+    task.digSites.set(plan.key(block.position), { position: lastBlock, time: now(), name: block.name, temporary });
     task.lastDigAt = now();
     // Remember where a trunk stood so a sapling can replace the felled tree.
-    if (task.kind === "forest" && task.replantSaplings && plan.isWood(block.name)) {
+    if (task.kind !== "forest" || temporary || !plan.isWood(block.name)) return;
+    task.forestWood ||= new Set();
+    task.forestWood.add(block.name);
+    if (task.replantSaplings) {
       const soil = bot.blockAt(block.position.offset(0, -1, 0));
       const sapling = saplingFor(bot.registry, block.name);
-      if (sapling && soil && SAPLING_SOIL.has(soil.name)) {
+      if (sapling && soil && SAPLING_SOIL.has(soil.name) &&
+          !task.largeTreeSoils?.has(plan.key(soil.position)) && !/^(dark|pale)_oak_log$/.test(block.name)) {
         task.saplings ||= new Map();
-        task.saplings.set(plan.key(soil.position), { position: soil.position.clone(), sapling });
+        task.saplings.set(plan.key(soil.position), { soils: [soil.position.clone()], sapling,
+          trunk: task.forestTrunk, log: block.name });
       }
     }
   }
@@ -249,9 +284,10 @@ function createGatheringController(bot, options = {}, hooks = {}) {
   function routeBreakReason(block) {
     if ((travelRouting() || storageWalking) && protectsStorageBlock(block)) return "Готовый подход к складу";
     const travel = travelRouting();
+    if (!travel && task?.kind === "forest" && forestSupport(block)) return "Временная опора для рубки";
     if (!travel && (!task?.routeDig || !plan.insideTask(task, block.position)))
       return "Блок вне области добычи";
-    if (!travel && task.kind === "forest" && !plan.isWood(block.name) && !plan.isLeaves(block.name))
+    if (!travel && task.kind === "forest" && !plan.isWood(block.name) && !forestFoliage(block.name))
       return "Блок не относится к дереву";
     if (!travel && task.kind === "forest" && machine.activeState === states.move &&
         plan.isWood(target?.name || "") && plan.isWood(block.name))
@@ -259,7 +295,7 @@ function createGatheringController(bot, options = {}, hooks = {}) {
     if (!travel && passageFloors.get(plan.key(block.position)) === block.type) return "Пол готового прохода";
     const unsafe = plan.safetyReason(bot, block);
     if (unsafe) return unsafe;
-    if (plan.supportBlock(bot, block)) {
+    if (!(task.kind === "forest" && forestVine(block)) && plan.supportBlock(bot, block)) {
       const ownSupport = task.kind === "deliver" && task.deliveryPhase === "return" &&
         task.scaffolds.get(plan.key(block.position)) === block.type;
       const landing = bot.blockAt(block.position.offset(0, -1, 0));
@@ -268,10 +304,12 @@ function createGatheringController(bot, options = {}, hooks = {}) {
     }
     return null;
   }
+  function handlesDigTool() {
+    return Boolean(task && (travelRouting() ||
+      (task.routeDig && [states.move, states.pickup, states.explore].includes(machine.activeState))));
+  }
   async function routeDig(block, ...args) {
-    if (!task || (!travelRouting() && (!task.routeDig ||
-        ![states.move, states.pickup, states.explore].includes(machine.activeState))))
-      return originalDig(block, ...args);
+    if (!handlesDigTool()) return originalDig(block, ...args);
     const signal = abort.signal;
     guard(signal);
     const travel = travelRouting();
@@ -292,6 +330,7 @@ function createGatheringController(bot, options = {}, hooks = {}) {
       throw new Error("На блоке стоит другой бот; прокладываю путь иначе");
     const unsafe = routeBreakReason(block);
     if (unsafe) throw new WorkError(`Нельзя безопасно проложить путь: ${unsafe}`);
+    if (!travel && task.kind === "forest" && forestVine(block)) return cutForestVine(block, signal);
     if (!travel && inventoryFull()) throw new InventoryFull();
     await selectTool(block, signal);
     if (bot.setControlState)
@@ -336,10 +375,11 @@ function createGatheringController(bot, options = {}, hooks = {}) {
     const along = [Math.sign(dx), 0], across = [0, Math.sign(dz)];
     const directions = (Math.abs(dx) >= Math.abs(dz) ? [along, across] : [across, along])
       .filter(([x, z]) => x || z);
+    const blocksWay = block => block?.boundingBox === "block" || (task.kind === "forest" && forestVine(block));
     for (const [x, z] of directions) {
       const blocking = [feet.offset(x, 1, z), feet.offset(x, 0, z)]
         .map((position) => bot.blockAt(position))
-        .filter((block) => block && block.boundingBox === "block");
+        .filter(blocksWay);
       if (!blocking.length) continue;
       if (blocking.some((block) => routeBreakReason(block) || (crew && underPlayer(plan.key(block.position))) ||
           !bot.canDigBlock(block) || (!travelRouting() && task.count && task.mined >= task.count && matchesTarget(block))))
@@ -348,7 +388,11 @@ function createGatheringController(bot, options = {}, hooks = {}) {
       for (const block of blocking) {
         guard(signal);
         const live = bot.blockAt(block.position);
-        if (!live || live.boundingBox !== "block") continue;
+        if (!blocksWay(live)) continue;
+        if (task.kind === "forest" && forestVine(live)) {
+          await cutForestVine(live, signal);
+          continue;
+        }
         await selectTool(live, signal);
         if (bot.setControlState)
           await waitForMiningGround(bot, () => {
@@ -367,6 +411,8 @@ function createGatheringController(bot, options = {}, hooks = {}) {
     return false;
   }
   bot.dig = routeDig;
+  bot.pathfinder.handlesDigTool = handlesDigTool;
+  bot.pathfinder.scaffoldItems = forestPlacementItems;
 
   const busy = () => Boolean(task || queue.length || pending);
   function taskSummary(entry) {
@@ -688,6 +734,7 @@ function createGatheringController(bot, options = {}, hooks = {}) {
   // Test the same face we will actually aim at instead of requiring a center ray.
   function visibleFace(block, feet = bot.entity.position, leafPath = null) {
     if (!block) return null;
+    if (forestVine(block)) return visibleVine(block, feet)?.face || null;
     if (!bot.world?.raycast)
       return bot.canDigBlock(block) && bot.canSeeBlock?.(block) !== false ? "raycast" : null;
     const eye = feet.offset(0, bot.entity.eyeHeight || 1.62, 0);
@@ -718,6 +765,70 @@ function createGatheringController(bot, options = {}, hooks = {}) {
     }
     return null;
   }
+  function visibleVine(block, feet = bot.entity.position) {
+    const eye = feet.offset(0, bot.entity.eyeHeight || 1.62, 0);
+    const properties = block.getProperties?.() || {};
+    // Vines have no collision box. Aim inside their thin selection surface
+    // and raycast all the way there to check for an intervening solid.
+    const sides = Object.keys(VINE_SIDES).filter(side => properties[side] === true || properties[side] === "true");
+    const center = block.position.offset(0.5, 0.5, 0.5);
+    const spots = sides.length ? sides.map(side => {
+      const normal = new Vec3(...VINE_SIDES[side]);
+      return { point: center.plus(normal.scaled(0.47)), face: normal.scaled(-1) };
+    }) : [{ point: center, face: new Vec3(0, 1, 0) }];
+    return spots.find(({ point }) => {
+      const delta = point.minus(eye), distance = delta.norm();
+      if (distance > settings.digReach) return false;
+      const hit = distance && bot.world?.raycast?.(eye, delta.scaled(1 / distance), distance);
+      return !hit || hit.position.equals(block.position);
+    });
+  }
+  function safeForestVine(block) {
+    return forestVine(block) && task.kind === "forest" && task.routeDig && (task.forestSpiral ? safeSpiralBlock(block) :
+      plan.insideTask(task, block.position) && !crewProtected(block) && !plan.safetyReason(bot, block));
+  }
+  function vineHasLanding() {
+    const { x, y, z } = bot.entity.position;
+    const columns = [];
+    for (const bx of new Set([Math.floor(x - 0.29), Math.floor(x + 0.29)]))
+      for (const bz of new Set([Math.floor(z - 0.29), Math.floor(z + 0.29)])) columns.push(new Vec3(bx, 0, bz));
+    const limit = Math.max(1, Math.min(3, movementSettings?.maxDropDown ?? 2));
+    for (let floorY = Math.floor(y) - 1; y - floorY - 1 <= limit; floorY--) {
+      const layer = columns.map(pos => bot.blockAt(pos.offset(0, floorY, 0)));
+      if (layer.some(block => !fullSupport(block) && !openSpiralCell(block) && !safeForestVine(block))) return false;
+      if (layer.some(fullSupport)) return true;
+    }
+    return false;
+  }
+  async function cutForestVine(block, signal) {
+    const pos = block.position;
+    const check = () => {
+      const live = bot.blockAt(pos);
+      if (!forestVine(live)) return null;
+      const attached = forestVine(bot.blockAt(bot.entity.position));
+      const aim = safeForestVine(live) && bot.canDigBlock(live) && visibleVine(live);
+      if (!aim || (!bot.entity.onGround && !(attached && vineHasLanding())))
+        throw new NavigationError("noPath", "Не удалось безопасно срезать лиану");
+      return { live, ...aim };
+    };
+    await operation(async () => {
+      const view = check();
+      if (!view) return;
+      await bot.lookAt(view.point, true);
+      guard(signal);
+      const current = check();
+      if (current) await originalDig(current.live, "ignore", current.face);
+    }, signal, Math.max(settings.operationTimeoutMs, tool.getDigTime(block, bot.heldItem) + 5000));
+    await confirmBlockRemoved(block, signal);
+  }
+  async function releaseForestVine(signal) {
+    if (task.kind !== "forest" || !task.routeDig) return false;
+    const vine = bot.blockAt(bot.entity.position);
+    if (!safeForestVine(vine) || (!bot.entity.onGround && !vineHasLanding())) return false;
+    bot.clearControlStates?.();
+    await cutForestVine(vine, signal);
+    return true;
+  }
   function miningGoal(block) {
     const goal = goals.GoalLookAt.fromBlock(bot.pathfinder.world, block, settings.digReach);
     if (bot.world?.raycast) {
@@ -728,39 +839,121 @@ function createGatheringController(bot, options = {}, hooks = {}) {
     }
     return goal;
   }
-  async function climbTrunkColumn(block, canReach, signal, timeout) {
-    if (!task.scaffold || !bot.entity.onGround) return false;
-    const blocks = bot.inventory.items().reduce((total, item) =>
-      total + (plan.SCAFFOLD_ITEMS.has(item.name) ? item.count : 0), 0);
-    if (!blocks) return false;
+  async function collectForestMaterials(signal) {
+    if (!task.scaffold || !task.forestWood?.size) return false;
+    await awaitDrops(signal);
+    const feet = bot.entity.position;
+    const wood = drops().filter(entity => forestMaterial(entity.getDroppedItem()) &&
+      entity.position.distanceTo(feet) <= 12 && entity.position.y <= feet.y + 1.5 &&
+      (!task.scaffolds.size || entity.position.y >= feet.y - 2));
+    if (!wood.length) return false;
+    task.forestSupplyDrops = new Set(wood.map(entity => entity.id));
+    pickupOnly = false;
+    desired = "pickup";
+    return true;
+  }
+  async function returnForForestMaterials(signal) {
+    if (!task.scaffolds.size || task.forestResupplyAt === task.mined) return false;
+    const feet = bot.entity.position;
+    if (!drops().some(entity => forestMaterial(entity.getDroppedItem()) &&
+        entity.position.y < feet.y - 2 && entity.position.xzDistanceTo(feet) <= 12)) return false;
+    await leaveForestHeight(signal);
+    task.forestResupplyAt = task.mined;
+    if (!await collectForestMaterials(signal)) desired = "scan";
+    return true;
+  }
+  async function buildTrunkAccess(block, canReach, signal, timeout) {
+    if (!task.scaffold || !bot.entity.onGround || belongsToWideTrunk(block)) return false;
+    const stock = forestScaffoldItems(bot.inventory.items()).reduce((total, item) => total + item.count, 0);
+    if (!stock) return false;
     const feet = bot.entity.position.floored();
-    const base = new Vec3(block.position.x, feet.y, block.position.z);
-    if (feet.xzDistanceTo(base) > settings.digReach || bot.blockAt(base.offset(0, -1, 0))?.boundingBox !== "block")
-      return false;
-    for (let rise = 0; rise <= blocks && base.y + rise <= block.position.y - 2; rise++) {
-      const step = base.offset(0, rise, 0);
-      if (![step, step.offset(0, 1, 0)].every((pos) => plan.AIR.has(bot.blockAt(pos)?.name))) break;
-      if (!canReach(step.offset(0.5, 0, 0.5))) continue;
-      const movement = { ...bot.pathfinder.defaultMoveSettings };
-      try {
-        bot.pathfinder.setMoveOptions?.({ exclusionAreasPlace: [
-          ...(movement.exclusionAreasPlace || []),
-          ({ position }) => position.x === base.x && position.z === base.z &&
-            position.y >= base.y && position.y < step.y ? 0 : Infinity,
-        ] });
-        await navigateOnce(new goals.GoalBlock(step.x, step.y, step.z), signal, timeout);
-        return canReach(bot.entity.position);
-      } catch (error) {
-        guard(signal);
-        if (!(error instanceof NavigationError)) throw error;
-        return false;
-      } finally {
-        if (!signal.aborted) bot.pathfinder.setMoveOptions?.(movement);
+    const target = block.position;
+    const underLog = new Vec3(target.x, feet.y, target.z);
+    const air = pos => plan.AIR.has(bot.blockAt(pos)?.name);
+    const passable = pos => air(pos) || (task.routeDig && plan.isLeaves(bot.blockAt(pos)?.name));
+    const headroom = pos => passable(pos) && passable(pos.offset(0, 1, 0));
+    const placeable = pos => air(pos) && plan.insideTask(task, pos) && !protectsStoragePlacement(pos);
+    const routes = [];
+    const bases = feet.equals(underLog) || feet.xzDistanceTo(underLog) > settings.digReach ? [feet] : [feet, underLog];
+    for (const base of bases) {
+      const floor = bot.blockAt(base.offset(0, -1, 0));
+      if (!fullSupport(floor) || plan.isLeaves(floor.name)) continue;
+      const column = [];
+      const maxY = Math.max(feet.y, target.y);
+      for (let y = base.y; y <= maxY && column.length <= stock; y++) {
+        const top = base.offset(0, y - base.y, 0);
+        if (!headroom(top)) break;
+        if (y >= target.y - settings.digReach - (bot.entity.eyeHeight || 1.62)) {
+          // At each useful height, try the tower itself or a short cardinal
+          // bridge from its top toward a stance with a reachable log face.
+          const addRoute = (candidate, supports) => {
+            if (!supports.size || supports.size > stock || !headroom(candidate) ||
+                !canReach(candidate.offset(0.5, 0, 0.5))) return false;
+            routes.push({ stand: candidate.clone(), placements: new Set(supports),
+              cost: supports.size * 2 + base.distanceTo(feet) + candidate.xzDistanceTo(top) });
+            return true;
+          };
+          for (const axes of [["x", "z"], ["z", "x"]]) {
+            const stand = top.clone();
+            const placements = new Set(column);
+            bridge:
+            for (const axis of axes) {
+              while (true) {
+                if (!headroom(stand) || placements.size > stock) break bridge;
+                if (addRoute(stand, placements)) break bridge;
+                if (stand[axis] === target[axis]) break;
+                stand[axis] += Math.sign(target[axis] - stand[axis]);
+                const support = stand.offset(0, -1, 0);
+                const existing = bot.blockAt(support);
+                if (placeable(support)) placements.add(plan.key(support));
+                else if (!fullSupport(existing) || plan.isLeaves(existing.name)) break bridge;
+              }
+            }
+          }
+          // While standing on a stump, a temporary ledge is viable only
+          // if there is a one-block landing below it for cleanup.
+          if (top.equals(feet) && floor.position.equals(target)) for (const [dx, dz] of CARDINAL) {
+            const side = feet.offset(dx, 0, dz);
+            const support = side.offset(0, -1, 0);
+            if (placeable(support) && fullSupport(bot.blockAt(side.offset(0, -2, 0))))
+              addRoute(side, new Set([plan.key(support)]));
+          }
+        }
+        if (!placeable(top)) break;
+        column.push(plan.key(top));
       }
     }
-    return false;
+    const movement = { ...bot.pathfinder.defaultMoveSettings };
+    const tried = new Set();
+    forestPlacing = true;
+    try {
+      for (const { stand, placements } of routes.sort((a, b) => a.cost - b.cost)) {
+        const key = plan.key(stand);
+        if (tried.has(key)) continue;
+        if (tried.size >= 3) break;
+        tried.add(key);
+        try {
+          bot.pathfinder.setMoveOptions?.({ canPlace: true, allow1by1towers: true, allowDiagonalBridging: false,
+            exclusionAreasPlace: [...(movement.exclusionAreasPlace || []),
+              ({ position }) => placements.has(plan.key(position)) ? 0 : Infinity] });
+          await navigateOnce(goals.GoalBlock.fromVec(stand), signal, timeout, task.routeDig);
+          if (canReach(bot.entity.position)) return true;
+        } catch (error) {
+          guard(signal);
+          if (!(error instanceof NavigationError)) throw error;
+          // A partially built path is useful for the next target or cleanup.
+          if ([...placements].some(pos => task.scaffolds.has(pos))) return false;
+        }
+      }
+      return false;
+    } finally {
+      forestPlacing = false;
+      if (!signal.aborted) bot.pathfinder.setMoveOptions?.(movement);
+    }
   }
   async function approachTrunk(block, signal) {
+    if (await releaseForestVine(signal))
+      await waitForMiningGround(bot, () => { guard(signal); return false; });
     const position = block.position;
     const startY = Math.floor(bot.entity.position.y);
     // A log can be chopped from several blocks below its crown. Aim the
@@ -769,7 +962,7 @@ function createGatheringController(bot, options = {}, hooks = {}) {
     const goal = new goals.GoalNear(position.x + 0.5, lowY, position.z + 0.5, 0);
     const canReach = (feet) => {
       if (feet.y > Math.max(startY, position.y + 1)) return false;
-      if (plan.supportBlock(bot, block, feet)) return false;
+      if (plan.supportBlock(bot, block, feet) || forestVine(bot.blockAt(feet))) return false;
       const leaves = task.routeDig ? [] : null;
       return Boolean(visibleFace(block, feet, leaves)) && !leaves?.some((leaf) => plan.supportBlock(bot, leaf, feet));
     };
@@ -780,7 +973,10 @@ function createGatheringController(bot, options = {}, hooks = {}) {
     };
     const timeout = Math.min(settings.moveTimeoutMs, FOREST_STALL_MS);
     const high = position.y - startY >= Math.floor(settings.digReach + (bot.entity.eyeHeight || 1.62));
-    if (!canReach(bot.entity.position) && !(high && await climbTrunkColumn(block, canReach, signal, timeout))) {
+    const alreadyInReach = canReach(bot.entity.position);
+    if (!alreadyInReach && high &&
+        !bot.inventory.items().some(forestMaterial) && await collectForestMaterials(signal)) return false;
+    if (!alreadyInReach && !(high && await buildTrunkAccess(block, canReach, signal, timeout))) {
       const movement = { ...bot.pathfinder.defaultMoveSettings };
       try {
         bot.pathfinder.setMoveOptions?.({ canPlace: false });
@@ -788,30 +984,39 @@ function createGatheringController(bot, options = {}, hooks = {}) {
       } catch (error) {
         guard(signal);
         if (!(error instanceof NavigationError)) throw error;
-        if (await clearWayToward(position, signal)) {
-          await navigateOnce(goal, signal, timeout, task.routeDig);
-        } else {
+        let failure = error;
+        if (await releaseForestVine(signal) || await clearWayToward(position, signal)) {
+          try { await navigateOnce(goal, signal, timeout, task.routeDig); }
+          catch (retry) {
+            guard(signal);
+            if (!(retry instanceof NavigationError)) throw retry;
+            failure = retry;
+          }
+        }
+        if (!canReach(bot.entity.position)) {
           bot.pathfinder.setMoveOptions?.(movement);
-          if (high || !await climbTrunkColumn(block, canReach, signal, timeout)) throw error;
+          if (await collectForestMaterials(signal)) return false;
+          if (!await buildTrunkAccess(block, canReach, signal, timeout)) throw failure;
         }
       } finally {
         if (!signal.aborted) bot.pathfinder.setMoveOptions?.(movement);
       }
     }
-    if (!allowed(bot.blockAt(position))) return;
+    if (!allowed(bot.blockAt(position))) return true;
     // Clear only foliage intersecting a reachable face, checking the live
     // world again after each dig. The last ray is the one used for mining.
     for (let attempt = 0; attempt < Math.ceil(settings.digReach) && !visibleFace(block); attempt++) {
       const leaves = [];
       if (!task.routeDig || !visibleFace(block, bot.entity.position, leaves) || !leaves.length) break;
       const leaf = leaves[0];
-      if (task.count && task.mined >= task.count) return;
+      if (task.count && task.mined >= task.count) return true;
       await operation(() => routeDig(leaf, true, visibleFace(leaf) || "raycast"), signal,
         Math.max(settings.operationTimeoutMs, tool.getDigTime(leaf, bot.heldItem) + 5000));
       if (bot.blockAt(leaf.position)?.type === leaf.type) break;
     }
     if (!visibleFace(block) || plan.supportBlock(bot, block))
       throw new NavigationError("noPath", "Не удалось открыть доступную грань ствола");
+    return true;
   }
   async function lightPassage(signal) {
     guard(signal);
@@ -884,7 +1089,35 @@ function createGatheringController(bot, options = {}, hooks = {}) {
     return (task.candidates || []).map((pos) => bot.blockAt(pos)).filter(allowed);
   }
   function forestSiteIncludes(position) {
-    return !crewEnabled() || site?.key === crewTools.siteKey(crewTools.layoutFor(task), crewTools.dimensionOf(bot), position);
+    if (!crewEnabled()) return true;
+    const spiral = task.forestSpiral;
+    if (spiral?.reserved && (spiral.logs.has(plan.key(position)) || spiralContains(spiral, position) ||
+        spiral.entryClearance?.some(pos => pos.equals(position)))) return true;
+    return site?.key === crewTools.siteKey(crewTools.layoutFor(task), crewTools.dimensionOf(bot), position);
+  }
+  function spiralContains(spiral, position) {
+    return position.y >= spiral.origin.y && position.y <= spiral.origin.y + spiral.height + 2 &&
+      spiral.corners.some(pos => pos.x === position.x && pos.z === position.z) &&
+      (!task.area || plan.insideTask(task, position));
+  }
+  function withinSpiralWork(spiral, block) {
+    return (block.name === spiral.name || forestFoliage(block.name)) && spiralContains(spiral, block.position) ||
+      (!task.area && block.name === spiral.name && spiral.logs.has(plan.key(block.position)));
+  }
+  function belongsToWideTrunk(block) {
+    const tree = task.forestWide;
+    if (tree?.name === block.name && block.position.y >= tree.origin.y &&
+        tree.corners.some(pos => pos.x === block.position.x && pos.z === block.position.z)) return true;
+    if (!WIDE_TRUNKS.has(block.name)) return false;
+    return CORNERS.some(([dx, dz]) => [-1, 0].some(dy => {
+      const origin = block.position.offset(-dx, dy, -dz);
+      return CORNERS.every(([x, z]) => [0, 1].every(y => verticalTrunkLog(origin.offset(x, y, z), block.name)));
+    }));
+  }
+  function verticalTrunkLog(pos, name) {
+    const block = bot.blockAt(pos);
+    return block?.name === name && (block.getProperties?.().axis ?? "y") === "y" &&
+      !forestSupport(block) && !sharedForestSupports.has(plan.key(pos));
   }
   function focusTrunk(block) {
     // Keep connected logs even after the lower part has been removed. Crew
@@ -894,8 +1127,9 @@ function createGatheringController(bot, options = {}, hooks = {}) {
     const limit = Math.max(512, settings.scanLimit * 4);
     const include = (next) => {
       const key = plan.key(next);
-      if (positions.length >= limit || trunk.has(key) || !forestSiteIncludes(next) ||
-          !plan.insideTask(task, next) || bot.blockAt(next)?.name !== block.name) return;
+      if (positions.length >= limit || trunk.has(key) || !forestSiteIncludes(next) || !plan.insideTask(task, next)) return;
+      const log = bot.blockAt(next);
+      if (log?.name !== block.name || forestSupport(log)) return;
       trunk.add(key);
       positions.push(next);
     };
@@ -903,22 +1137,115 @@ function createGatheringController(bot, options = {}, hooks = {}) {
       const pos = positions[index];
       for (let x = -1; x <= 1; x++) for (let y = -1; y <= 1; y++) for (let z = -1; z <= 1; z++)
         include(pos.offset(x, y, z));
-      // Resume a partially chopped column across a single missing log.
-      for (const y of [-1, 1])
-        if (plan.AIR.has(bot.blockAt(pos.offset(0, y, 0))?.name)) include(pos.offset(0, y * 2, 0));
+      // A previous trip can have left several gaps in the same column.
+      for (const dy of [-1, 1]) for (let gap = 1; gap <= 3; gap++) {
+        const name = bot.blockAt(pos.offset(0, dy * gap, 0))?.name;
+        if (!plan.AIR.has(name) && !forestFoliage(name)) break;
+        include(pos.offset(0, dy * (gap + 1), 0));
+      }
     }
     task.forestTrunk = positions;
+    if (WIDE_TRUNKS.has(block.name)) focusWideTrunk(positions, block.name);
+  }
+  function focusWideTrunk(positions, name) {
+    const trunkLog = pos => verticalTrunkLog(pos, name);
+    const rooted = pos => trunkLog(pos) && spiralGround(bot.blockAt(pos.offset(0, -1, 0)));
+    const bases = new Map(positions.filter(rooted).map(pos => [plan.key(pos), pos]));
+    if (!bases.size) {
+      // The closest column can already be missing its root, with the intact
+      // corners across a crew-cell boundary. Read those adjacent columns too.
+      for (const pos of positions.slice(0, 32)) for (let dy = 0; dy >= -3; dy--)
+        for (let dx = -1; dx <= 1; dx++) for (let dz = -1; dz <= 1; dz++) {
+          const base = pos.offset(dx, dy, dz);
+          if (rooted(base)) bases.set(plan.key(base), base);
+        }
+    }
+    for (const base of bases.values()) for (const [dx, dz] of CORNERS) {
+      const origin = base.offset(-dx, 0, -dz);
+      const corners = CORNERS.map(([x, z]) => origin.offset(x, 0, z));
+      const soils = corners.map(pos => pos.offset(0, -1, 0));
+      // The bottom can already be partly chopped. The next complete layer
+      // identifies the footprint, while the entry still needs an intact step.
+      const partialBase = corners.every(pos => trunkLog(pos) || plan.AIR.has(bot.blockAt(pos)?.name)) &&
+        corners.every(pos => trunkLog(pos.offset(0, 1, 0)));
+      if ((!corners.every(trunkLog) && !partialBase) || !soils.every(pos => spiralGround(bot.blockAt(pos)))) continue;
+      const logs = new Map(positions.map(pos => [plan.key(pos), pos]));
+      for (const corner of corners) {
+        if (trunkLog(corner)) logs.set(plan.key(corner), corner);
+        for (let pos = corner.offset(0, 1, 0); bot.blockAt(pos)?.name === name; pos = pos.offset(0, 1, 0))
+          logs.set(plan.key(pos), pos);
+      }
+      const sapling = saplingFor(bot.registry, name);
+      if (task.replantSaplings && sapling && corners.every(pos => plan.insideTask(task, pos)) &&
+          soils.every(pos => SAPLING_SOIL.has(bot.blockAt(pos)?.name))) {
+        task.saplings ||= new Map();
+        task.largeTreeSoils ||= new Set();
+        for (const soil of soils) {
+          task.saplings.delete(plan.key(soil));
+          task.largeTreeSoils.add(plan.key(soil));
+        }
+        task.saplings.set(plan.key(soils[0]), { soils, sapling, trunk: [...logs.values()], log: name });
+      }
+      let height = 1;
+      while (corners.every(pos => trunkLog(pos.offset(0, height, 0)))) height++;
+      if (height < 2) continue;
+      task.forestWide = { name, origin, corners };
+      if (!bot.world?.raycast || !bot.setControlState || !bot.lookAt || (crewEnabled() && logs.size > 256)) return;
+      // A radial forest job selects the tree at its roots. Keep the entire
+      // 2×2 trunk in scope once its base is selected, including a tall crown.
+      // A marked cuboid has an explicit ceiling and remains a hard boundary.
+      if (!corners.every(pos => plan.insideTask(task, pos))) return;
+      const remaining = task.count ? task.count - task.mined : Infinity;
+      let planned = 0, cost = 0, plannedCost = 0;
+      // A shortened ascent leaves a two-block-high room at its top so the
+      // bot can still move to the centre and dismantle the lower steps.
+      for (let dy = 0; dy <= height + 1; dy++) {
+        const layer = corners.map(pos => bot.blockAt(pos.offset(0, dy, 0)));
+        const cuts = layer.filter(block => block?.name === name || (task.routeDig && forestFoliage(block?.name)));
+        if (layer.some(block => !block || (!openSpiralCell(block) && !cuts.includes(block))) ||
+            cuts.some(block => (task.area && !plan.insideTask(task, block.position)) || plan.safetyReason(bot, block))) break;
+        cost += cuts.filter(block => block.name === name || (task.leaves && plan.isLeaves(block.name))).length;
+        if (cost > remaining) break;
+        if (dy >= 2) {
+          planned = dy - 1;
+          plannedCost = cost;
+        }
+      }
+      if (!planned) return;
+      const entries = corners.flatMap((corner, index) => {
+        if (!trunkLog(corner)) return [];
+        const [x, z] = CORNERS[index];
+        return [corner.offset(x * 2 - 1, 0, 0), corner.offset(0, 0, z * 2 - 1)]
+          .flatMap(foot => [foot, foot.offset(0, 1, 0)])
+          .flatMap(foot => {
+            if (!spiralGround(bot.blockAt(foot.offset(0, -1, 0)))) return [];
+            const headroom = [foot, foot.offset(0, 1, 0)];
+            if (foot.y === origin.y) headroom.push(foot.offset(0, 2, 0));
+            const clearance = headroom.filter(pos => !openSpiralCell(bot.blockAt(pos)));
+            if (!clearance.every(pos => task.routeDig && plan.insideTask(task, pos) &&
+                forestFoliage(bot.blockAt(pos)?.name) && !plan.safetyReason(bot, bot.blockAt(pos))) ||
+                (task.leaves && plannedCost + clearance.filter(pos => plan.isLeaves(bot.blockAt(pos).name)).length > remaining)) return [];
+            return [{ foot, index, headroom }];
+          });
+      }).sort((a, b) => a.foot.distanceTo(bot.entity.position) - b.foot.distanceTo(bot.entity.position));
+      if (!entries.length) return;
+      task.forestSpiral = { origin, corners, entries, height: planned, short: planned < height, name, logs,
+        climbed: 0, descending: false };
+      return;
+    }
   }
   function trunkTargets() {
     return (task.forestTrunk || []).map((pos) => bot.blockAt(pos))
       .filter((block) => allowed(block) && plan.isWood(block.name));
   }
-  function retryExposedLogs(removed) {
-    for (const position of task.forestTrunk) {
+  function retryExposedLogs() {
+    if (!task.failed.size) return;
+    for (const position of task.forestTrunk || []) {
       const key = plan.key(position);
-      if (!task.failed.has(key) || position.y >= removed.y || position.distanceTo(removed) > 2) continue;
+      if (!task.failed.has(key)) continue;
       const log = bot.blockAt(position);
-      if (log && plan.isWood(log.name) && !plan.supportBlock(bot, log) && visibleFace(log)) task.failed.delete(key);
+      if (log && plan.isWood(log.name) && !forestSupport(log) && !plan.safetyReason(bot, log) &&
+          !plan.supportBlock(bot, log) && visibleFace(log)) task.failed.delete(key);
     }
   }
   function lowestLogs(candidates) {
@@ -1281,20 +1608,27 @@ function createGatheringController(bot, options = {}, hooks = {}) {
     const support = bot.blockAt(feet.offset(0, -1, 0));
     const owned = support && scaffoldTask.scaffolds.get(plan.key(support.position));
     if (!owned || owned !== support.type || !bot.entity.onGround) return false;
-    const landing = bot.blockAt(support.position.offset(0, -1, 0));
+    const landing = () => bot.blockAt(support.position.offset(0, -1, 0));
     // Remove only our own support, with an immediate solid landing one block
     // below. A natural floor, changed support, liquid or void is never used.
-    if (
-      landing?.boundingBox !== "block" ||
-      plan.FLUIDS.has(landing.name) ||
-      plan.safetyReason(bot, support)
-    )
-      return false;
+    const safe = () => {
+      const floor = landing();
+      return (task.kind === "forest" ? fullSupport(floor) : floor?.boundingBox === "block" && !plan.FLUIDS.has(floor.name)) &&
+        !plan.safetyReason(bot, support) && !crewProtected(support);
+    };
+    if (!safe()) return false;
     await operation(() => bot.pathfinder.stop(), signal);
     bot.clearControlStates();
     await selectTool(support, signal);
-    trackDig(support);
-    await operation(() => digWithAim(support, visibleFace(support) || "raycast", signal), signal);
+    if (task.kind === "forest") {
+      await harvestBlock(support, signal, () => {
+        if (!safe() || !onTrunkStep(feet.offset(0.5, 0, 0.5))) throw new WorkError("Потеряна опора для спуска");
+      });
+      retryExposedLogs();
+    } else {
+      trackDig(support);
+      await operation(() => digWithAim(support, visibleFace(support) || "raycast", signal), signal);
+    }
     scaffoldTask.scaffolds.delete(plan.key(support.position));
     const until = now() + 3000;
     while (bot.entity.position.y > feet.y - 0.9 || !bot.entity.onGround) {
@@ -1303,8 +1637,54 @@ function createGatheringController(bot, options = {}, hooks = {}) {
     }
     return true;
   }
+  async function clearForestSupports(signal) {
+    if (!task.scaffolds.size) return;
+    const previous = { ...bot.pathfinder.defaultMoveSettings };
+    bot.pathfinder.setMoveOptions?.({ ...FOREST_WALK, walkOnly: false, canDig: false, canPlace: false, maxDropDown: 1 });
+    try {
+      // A bridge is removed from its tip toward the tower, leaving the
+      // blocks behind the bot intact until it has walked back onto them.
+      for (const [key, type] of [...task.scaffolds].reverse()) {
+        guard(signal);
+        const pos = new Vec3(...key.split(",").map(Number));
+        const support = bot.blockAt(pos);
+        if (!support) throw new WorkError(`Чанк с временной опорой ${key} не загружен`);
+        if (support.type !== type) { task.scaffolds.delete(key); continue; }
+        const top = pos.offset(0, 1, 0);
+        if (plan.supportBlock(bot, support) && fullSupport(bot.blockAt(pos.offset(0, -1, 0)))) {
+          await walkTrunkStep(top, signal);
+          if (await descendScaffold(signal)) continue;
+        }
+        const canRemove = (feet) => !plan.supportBlock(bot, support, feet) && Boolean(visibleFace(support, feet));
+        if (!canRemove(bot.entity.position)) {
+          const goal = miningGoal(support);
+          goal.isEnd = node => canRemove(node.exitPos || new Vec3(node.x + 0.5, node.y, node.z + 0.5));
+          try {
+            await navigateOnce(goal, signal, Math.min(settings.moveTimeoutMs, FOREST_STALL_MS));
+          } catch (error) {
+            guard(signal);
+            if (!(error instanceof NavigationError)) throw error;
+            if (!bot.entity.onGround || !canRemove(bot.entity.position))
+              throw new WorkError(`Не удалось безопасно отойти с временной опоры ${key}`);
+          }
+        }
+        const check = () => {
+          if (!forestSupport(bot.blockAt(pos)) || !canRemove(bot.entity.position) ||
+              crewProtected(support) || plan.safetyReason(bot, support))
+            throw new WorkError(`Нельзя безопасно разобрать временную опору ${key}`);
+        };
+        check();
+        await selectTool(support, signal);
+        await harvestBlock(support, signal, check);
+        task.scaffolds.delete(key);
+        retryExposedLogs();
+      }
+    } finally {
+      if (!signal.aborted) bot.pathfinder.setMoveOptions?.(previous);
+    }
+  }
   async function leaveForestHeight(signal) {
-    while (task.scaffold && await descendScaffold(signal)) guard(signal);
+    await clearForestSupports(signal);
     const footing = task.forestFooting;
     task.forestFooting = null;
     if (!footing || bot.entity.position.y < footing.y + 2) return;
@@ -1313,9 +1693,270 @@ function createGatheringController(bot, options = {}, hooks = {}) {
       bot.pathfinder.setMoveOptions?.({ ...FOREST_WALK, canDig: false, canPlace: false, maxDropDown: 3 });
       await navigateOnce(new goals.GoalBlock(footing.x, footing.y, footing.z), signal,
         Math.min(settings.moveTimeoutMs, FOREST_STALL_MS));
+      retryExposedLogs();
     } catch (error) {
       guard(signal);
       if (!(error instanceof NavigationError)) throw error;
+    } finally {
+      if (!signal.aborted) bot.pathfinder.setMoveOptions?.(phaseSettings);
+    }
+  }
+  function onTrunkStep(feet) {
+    return bot.entity.onGround && Math.abs(bot.entity.position.y - feet.y) < 0.08 &&
+      bot.entity.position.xzDistanceTo(feet) < 0.2;
+  }
+  async function walkTrunkStep(feet, signal) {
+    const center = feet.offset(0.5, 0, 0.5);
+    await releaseForestVine(signal);
+    if (!onTrunkStep(center)) {
+      const goal = goals.GoalBlock.fromVec(feet);
+      const timeout = Math.min(settings.moveTimeoutMs, FOREST_STALL_MS);
+      try { await navigateOnce(goal, signal, timeout); }
+      catch (error) {
+        guard(signal);
+        if (!(error instanceof NavigationError) || !await releaseForestVine(signal)) throw error;
+        await navigateOnce(goal, signal, timeout);
+      }
+    }
+    if (!onTrunkStep(center)) throw new NavigationError("recovery", `Не удалось встать на ступень ${plan.key(feet)}`);
+  }
+  async function centerOnTrunk(center, signal) {
+    if (onTrunkStep(center)) return;
+    bot.setControlState("sneak", true);
+    try {
+      for (let tick = 0; tick < 30; tick++) {
+        guard(signal);
+        const { position, onGround, eyeHeight } = bot.entity;
+        if (!onGround || Math.abs(position.y - center.y) >= 0.08) break;
+        if (position.xzDistanceTo(center) < 0.1) {
+          bot.setControlState("forward", false);
+          await wait(100, signal);
+          if (onTrunkStep(center)) return;
+        }
+        await bot.lookAt(center.offset(0, eyeHeight || 1.62, 0), true);
+        guard(signal);
+        bot.setControlState("forward", true);
+        await wait(50, signal);
+      }
+      throw new Error("Не удалось встать в центре ствола");
+    } finally {
+      bot.setControlState("forward", false);
+      bot.setControlState("sneak", false);
+    }
+  }
+  function safeSpiralBlock(block, supported) {
+    return !plan.safetyReason(bot, block) && !crewProtected(block) && forestSiteIncludes(block.position) &&
+      (plan.insideTask(task, block.position) || withinSpiralWork(task.forestSpiral, block)) &&
+      (supported ? supported() : forestVine(block) || !plan.supportBlock(bot, block));
+  }
+  async function digSpiralBlock(block, signal, supported = null) {
+    if (forestVine(block)) return cutForestVine(block, signal);
+    if (inventoryFull()) throw new InventoryFull();
+    if (task.count && task.mined >= task.count) throw new Error("Количество целевых блоков уже достигнуто");
+    const safe = () => {
+      if (!safeSpiralBlock(block, supported))
+        throw new Error(`Нельзя безопасно срубить блок ${plan.key(block.position)}`);
+    };
+    safe();
+    await selectTool(block, signal);
+    await harvestBlock(block, signal, safe);
+  }
+  async function clearSpiralCells(spiral, positions, signal, { required = false, foliage = required, supported = null, reserve = 0 } = {}) {
+    const isStep = (pos) => spiral.steps[pos.y - spiral.origin.y]?.equals(pos);
+    for (let pass = 0; pass <= positions.length + Math.ceil(settings.digReach); pass++) {
+      guard(signal);
+      const remaining = positions.map(pos => bot.blockAt(pos)).filter(block => !openSpiralCell(block));
+      if (!remaining.length) return;
+      let next = null;
+      for (const block of remaining) {
+        if (!block || isStep(block.position) || !safeSpiralBlock(block, supported)) continue;
+        if (block.name === spiral.name || (foliage && task.routeDig && forestFoliage(block.name))) {
+          if (visibleFace(block)) { next = block; break; }
+          if (!foliage || !task.routeDig) continue;
+          const leaves = [];
+          if (visibleFace(block, bot.entity.position, leaves) && leaves.length &&
+              safeSpiralBlock(leaves[0], supported) && visibleFace(leaves[0])) {
+            next = leaves[0];
+            break;
+          }
+        }
+      }
+      if (!next) break;
+      if (!required && task.count && matchesTarget(next) && task.count - task.mined <= reserve) break;
+      await digSpiralBlock(next, signal, supported);
+    }
+    if (required) throw new NavigationError("noPath", "Проход внутри ствола перекрыт");
+  }
+  async function clearEntryVines(positions, signal) {
+    const timeout = Math.min(settings.moveTimeoutMs, FOREST_STALL_MS);
+    if (await releaseForestVine(signal))
+      await waitForMiningGround(bot, () => { guard(signal); return false; });
+    for (const pos of positions) {
+      const vine = bot.blockAt(pos);
+      if (!forestVine(vine)) continue;
+      if (!visibleVine(vine)) {
+        const goal = new goals.GoalNear(pos.x + 0.5, pos.y, pos.z + 0.5, 0);
+        goal.isEnd = node => {
+          const feet = node.exitPos || new Vec3(node.x + 0.5, node.y, node.z + 0.5);
+          return !forestVine(bot.blockAt(feet)) && Boolean(visibleVine(vine, feet));
+        };
+        await navigateOnce(goal, signal, timeout);
+      }
+      await cutForestVine(vine, signal);
+    }
+  }
+  async function climbSpiralStep(spiral, from, step, signal) {
+    if (bot.blockAt(step)?.name !== spiral.name) throw new NavigationError("noPath", "Ступень внутри ствола исчезла");
+    const to = step.offset(0, 1, 0);
+    const clearance = [to, to.offset(0, 1, 0)];
+    if (from.y < to.y) clearance.push(from.offset(0, 2, 0));
+    await clearSpiralCells(spiral, clearance, signal, { required: true });
+    try {
+      await walkTrunkStep(to, signal);
+    } catch (error) {
+      guard(signal);
+      if (!(error instanceof NavigationError)) throw error;
+      // A jump can graze the ceiling just above the landing even though
+      // there is room to stand there. Open that cell only after a failed jump.
+      await walkTrunkStep(from, signal);
+      const ceiling = to.offset(0, 2, 0);
+      if (from.y < to.y && (!task.count || ceiling.y <= spiral.origin.y + spiral.height + 1) &&
+          !openSpiralCell(bot.blockAt(ceiling)))
+        await clearSpiralCells(spiral, [ceiling], signal, { required: true });
+      try { await walkTrunkStep(to, signal); }
+      catch (retry) {
+        guard(signal);
+        if (!(retry instanceof NavigationError)) throw retry;
+        throw new NavigationError("recovery", `Не удалось подняться на ступень ${plan.key(step)}. ${retry.message}`);
+      }
+    }
+    spiral.climbed++;
+  }
+  async function enterSpiral(spiral, signal) {
+    for (const { foot, index, headroom } of spiral.entries) {
+      spiral.steps = Array.from({ length: spiral.height }, (_, i) =>
+        spiral.corners[(index + i) % 4].offset(0, i, 0));
+      if (!spiral.steps.every(pos => bot.blockAt(pos)?.name === spiral.name)) continue;
+      try {
+        spiral.entryClearance = headroom;
+        await clearEntryVines(headroom, signal);
+        const clearance = headroom.filter(pos => !openSpiralCell(bot.blockAt(pos)));
+        const movement = { ...bot.pathfinder.defaultMoveSettings };
+        if (clearance.length) bot.pathfinder.setMoveOptions?.({ canDig: true, exclusionAreasBreak: [
+          ...(movement.exclusionAreasBreak || []),
+          ({ position }) => clearance.some(pos => pos.equals(position)) ? 0 : Infinity,
+        ] });
+        try { await walkTrunkStep(foot, signal); }
+        finally { if (!signal.aborted) bot.pathfinder.setMoveOptions?.(movement); }
+        await climbSpiralStep(spiral, foot, spiral.steps[0], signal);
+        spiral.foot = foot;
+        spiral.exitHeadroom = headroom;
+        onStatus("Ствол 2×2. Поднимаюсь по винтовой лестнице внутри ствола");
+        return;
+      } catch (error) {
+        guard(signal);
+        if (!(error instanceof NavigationError)) throw error;
+      } finally {
+        spiral.entryClearance = null;
+      }
+    }
+    throw new NavigationError("noPath", "Нет доступного входа в ствол 2×2");
+  }
+  function onSpiralLevel(spiral, y) {
+    const { position, onGround } = bot.entity;
+    return onGround && Math.abs(position.y - y) < 0.08 &&
+      position.x >= spiral.origin.x && position.x <= spiral.origin.x + 2 &&
+      position.z >= spiral.origin.z && position.z <= spiral.origin.z + 2;
+  }
+  async function waitOnSpiralLevel(spiral, y, signal) {
+    let vinesCut = 0;
+    for (let tick = 0; tick < 24; tick++) {
+      guard(signal);
+      if (vinesCut < 3 && await releaseForestVine(signal)) { vinesCut++; continue; }
+      if (onSpiralLevel(spiral, y)) return;
+      if (bot.entity.onGround && bot.entity.position.y < y - 0.08) break;
+      await wait(50, signal);
+    }
+    throw new Error(`Бот не приземлился внутри ствола на высоте ${y}`);
+  }
+  async function spiralTrunk(spiral, signal) {
+    const phaseSettings = { ...bot.pathfinder.defaultMoveSettings };
+    bot.pathfinder.setMoveOptions?.({ ...FOREST_WALK, canDig: false, canPlace: false, maxDropDown: 1 });
+    try {
+      if (!spiral.foot) await enterSpiral(spiral, signal);
+      const { name, origin, corners, foot, steps } = spiral;
+      const logAt = pos => bot.blockAt(pos)?.name === name;
+      const row = y => corners.map(pos => pos.offset(0, y - origin.y, 0));
+      const centerAt = y => origin.offset(1, y - origin.y, 1);
+      const top = origin.y + spiral.height;
+      const dropLimit = Math.max(1, Math.min(3, movementSettings?.maxDropDown ?? 2));
+      const landingBelow = y => {
+        for (let drop = 1; drop <= dropLimit && y - drop >= origin.y; drop++) {
+          const landingY = y - drop;
+          const floor = row(landingY - 1).map(pos => bot.blockAt(pos));
+          if (landingY === origin.y) return floor.every(spiralGround) ? landingY : null;
+          if (floor.every(block => plan.AIR.has(block?.name) || safeForestVine(block) ||
+              (block?.name === name && fullSupport(block)))) {
+            if (floor.some(block => block.name === name)) return landingY;
+          } else return null;
+        }
+        return null;
+      };
+      if (!spiral.descending) {
+        const previous = spiral.climbed ? steps[spiral.climbed - 1].offset(0, 1, 0) : foot;
+        await walkTrunkStep(previous, signal);
+        task.forestFooting ||= foot;
+        while (spiral.climbed < steps.length) {
+          const step = steps[spiral.climbed];
+          const from = spiral.climbed ? steps[spiral.climbed - 1].offset(0, 1, 0) : foot;
+          await climbSpiralStep(spiral, from, step, signal);
+        }
+        await clearSpiralCells(spiral, [...row(top), ...row(top + 1)], signal, { required: true });
+        await centerOnTrunk(centerAt(top), signal);
+        const crown = task.forestTrunk.filter(pos => pos.y >= top && pos.y - top <= settings.digReach && logAt(pos) &&
+          (!spiral.short || spiralContains(spiral, pos))).sort((a, b) => a.y - b.y);
+        const reserve = task.count ? Array.from({ length: spiral.height }, (_, i) => row(origin.y + i))
+          .flat().filter(logAt).length : 0;
+        await clearSpiralCells(spiral, crown, signal, { foliage: true, reserve });
+        spiral.descending = true;
+        onStatus("Ствол 2×2. Разбираю лестницу сверху вниз");
+      }
+
+      while (spiral.climbed) {
+        const step = steps[spiral.climbed - 1];
+        const center = centerAt(step.y + 1);
+        const layer = row(step.y);
+        const support = logAt(step) ? step : layer.find(logAt);
+        if (support) {
+          await releaseForestVine(signal);
+          if (!onTrunkStep(center)) {
+            if (!onSpiralLevel(spiral, center.y)) await walkTrunkStep(support.offset(0, 1, 0), signal);
+            await centerOnTrunk(center, signal);
+          }
+          const centered = () => onTrunkStep(center) && logAt(support);
+          await clearSpiralCells(spiral, layer.filter(pos => !pos.equals(support)), signal,
+            { required: true, supported: centered });
+          const landing = landingBelow(center.y);
+          if (landing == null) throw new Error("Исчезла опора для спуска внутри ствола");
+          const fallVines = [];
+          for (let y = landing; y < step.y; y++) fallVines.push(...row(y).filter(pos => forestVine(bot.blockAt(pos))));
+          await clearSpiralCells(spiral, fallVines, signal, { required: true, supported: centered });
+          await digSpiralBlock(bot.blockAt(support), signal, () => centered() && landingBelow(center.y) === landing &&
+            layer.every(pos => pos.equals(support) || plan.AIR.has(bot.blockAt(pos)?.name)) &&
+            fallVines.every(pos => !forestVine(bot.blockAt(pos))));
+        }
+        const landing = landingBelow(center.y);
+        if (landing == null) throw new Error("Исчезла опора для спуска внутри ствола");
+        await waitOnSpiralLevel(spiral, landing, signal);
+        spiral.climbed = landing - origin.y;
+      }
+      spiral.entryClearance = spiral.exitHeadroom;
+      try {
+        await clearEntryVines(spiral.exitHeadroom, signal);
+        await walkTrunkStep(foot, signal);
+      } finally {
+        spiral.entryClearance = null;
+      }
     } finally {
       if (!signal.aborted) bot.pathfinder.setMoveOptions?.(phaseSettings);
     }
@@ -1476,38 +2117,50 @@ function createGatheringController(bot, options = {}, hooks = {}) {
     if (task.kind !== "forest" || !task.saplings?.size) return;
     for (const [entryKey, entry] of [...task.saplings]) {
       guard(signal);
-      const item = bot.inventory.items().find((value) => value.name === entry.sapling && value.count > 0);
-      // Keep the spot: saplings may still drop from decaying leaves.
-      if (!item) continue;
-      const soil = bot.blockAt(entry.position);
-      const above = bot.blockAt(entry.position.offset(0, 1, 0));
-      if (!soil || !SAPLING_SOIL.has(soil.name) || !plan.AIR.has(above?.name) ||
-          entry.position.distanceTo(bot.entity.position) > 32) {
-        task.saplings.delete(entryKey);
-        continue;
-      }
+      if (entry.trunk?.some(pos => bot.blockAt(pos)?.name === entry.log)) continue;
+      if (entry.soils[0].distanceTo(bot.entity.position) > 32) continue;
+      const above = pos => bot.blockAt(pos.offset(0, 1, 0))?.name;
+      const missing = entry.soils.filter(pos => above(pos) !== entry.sapling);
+      if (missing.some(pos => !SAPLING_SOIL.has(bot.blockAt(pos)?.name) || !plan.AIR.has(above(pos)))) continue;
+      const stock = () => bot.inventory.items().filter(value => value.name === entry.sapling && value.count > 0);
+      // Wait for enough saplings to fill the entire footprint. A retry keeps
+      // any matching saplings already placed before an interruption.
+      if (stock().reduce((total, item) => total + item.count, 0) < missing.length) continue;
       while (task.scaffold && (await descendScaffold(signal))) guard(signal);
       try {
-        const top = entry.position.offset(0.5, 1, 0.5);
-        if (bot.entity.position.offset(0, bot.entity.eyeHeight || 1.62, 0).distanceTo(top) > settings.digReach - 0.5)
-          await navigate(new goals.GoalNear(top.x, entry.position.y + 1, top.z, 2), signal);
-        await operation(() => bot.equip(item, "hand"), signal);
-        await operation(async () => {
-          const block = bot.blockAt(entry.position);
-          if (!SAPLING_SOIL.has(block?.name)) return;
+        for (const pos of missing) {
+          const reachable = (feet) => {
+            const soil = bot.blockAt(pos);
+            const top = pos.offset(0.5, 1, 0.5);
+            const eye = feet.offset(0, bot.entity.eyeHeight || 1.62, 0);
+            return SAPLING_SOIL.has(soil?.name) && !plan.supportBlock(bot, soil, feet) &&
+              eye.y > top.y && eye.distanceTo(top) <= settings.digReach - 0.5 &&
+              (!bot.world?.raycast || visibleFace(soil, feet)?.y === 1);
+          };
+          if (!reachable(bot.entity.position)) await navigate(new GoalContainerAccess(pos, reachable), signal);
+          if (above(pos) === entry.sapling) continue;
+          const item = stock()[0];
+          if (!item || !reachable(bot.entity.position) || !plan.AIR.has(above(pos))) break;
+          if (bot.heldItem !== item) await operation(() => bot.equip(item, "hand"), signal);
           const face = new Vec3(0, 1, 0);
-          await aimAtBlock(block, face, signal);
-          guard(signal);
-          if (!plan.AIR.has(bot.blockAt(entry.position.offset(0, 1, 0))?.name)) return;
-          await bot.placeBlock(block, face);
-          task.planted = (task.planted || 0) + 1;
-          onStatus(`Посажен ${entry.sapling} на месте срубленного дерева`);
-        }, signal);
+          await operation(async () => {
+            const soil = bot.blockAt(pos);
+            await aimAtBlock(soil, face, signal);
+            guard(signal);
+            if (!reachable(bot.entity.position) || !plan.AIR.has(above(pos))) return;
+            await bot.placeBlock(soil, face);
+            if (above(pos) === entry.sapling) {
+              task.planted = (task.planted || 0) + 1;
+              onStatus(`Посажен ${entry.sapling} на месте срубленного дерева`);
+            }
+          }, signal);
+          if (above(pos) !== entry.sapling) break;
+        }
       } catch (error) {
         if (error instanceof Interrupted || error instanceof WorkError || error instanceof InventoryFull) throw error;
         onStatus(`Саженец не посажен: ${error.message}`);
       }
-      task.saplings.delete(entryKey);
+      if (entry.soils.every(pos => above(pos) === entry.sapling)) task.saplings.delete(entryKey);
     }
   }
   // Split a field into 4x4 plots: one bot per plot, finishing it before the next.
@@ -1580,6 +2233,7 @@ function createGatheringController(bot, options = {}, hooks = {}) {
       return;
     }
     if (task.count && task.mined >= task.count) {
+      task.forestSpiral = null;
       if (task.kind === "forest") await leaveForestHeight(signal);
       await awaitDrops(signal);
       if (drops().length) {
@@ -1589,6 +2243,10 @@ function createGatheringController(bot, options = {}, hooks = {}) {
       }
       await replantSaplings(signal);
       finish(task.missedDrops ? "частично" : "готово");
+      return;
+    }
+    if (task.forestSpiral) {
+      desired = "move";
       return;
     }
     if (task.forestTrunk) {
@@ -1607,8 +2265,18 @@ function createGatheringController(bot, options = {}, hooks = {}) {
         desired = "idle";
         return;
       }
-      task.forestTrunk = null;
       await leaveForestHeight(signal);
+      // Removing a tower can expose an old stump or a log missed from above.
+      const exposed = !crewEnabled() || site ? await chooseTarget(trunkTargets()) : null;
+      guard(signal);
+      if (exposed) {
+        target = exposed;
+        desired = "move";
+        return;
+      }
+      task.forestTrunk = null;
+      task.forestWide = null;
+      task.replantDue = true;
       await awaitDrops(signal);
     }
     const loose = drops();
@@ -1708,7 +2376,7 @@ function createGatheringController(bot, options = {}, hooks = {}) {
         desired = "pickup";
         return;
       }
-      if (!task.area) await replantSaplings(signal);
+      await replantSaplings(signal);
       if (crewEnabled() && (await crewNext(signal))) return;
       const staffed = crewEnabled() && task.crewBlocked > 0;
       const scouted = crewEnabled() && (task.exploreHops || 0) > 0;
@@ -1746,13 +2414,51 @@ function createGatheringController(bot, options = {}, hooks = {}) {
   }
   async function move(signal) {
     guard(signal);
+    if (task.forestSpiral) {
+      const spiral = task.forestSpiral;
+      const dim = crewTools.dimensionOf(bot);
+      try {
+        if (crewEnabled()) {
+          const positions = [...spiral.logs.values()].filter(pos => bot.blockAt(pos)?.name === spiral.name);
+          if (!positions.length) {
+            task.forestSpiral = null;
+            desired = "scan";
+            return;
+          }
+          const lease = await crew.request("target", { dim, positions, all: true });
+          spiral.reserved = lease?.all === true;
+          guard(signal);
+          if (!spiral.reserved) {
+            await wait(250, signal);
+            desired = "idle";
+            return;
+          }
+        }
+        task.forestTrunk = [...spiral.logs.values()];
+        await spiralTrunk(spiral, signal);
+      } catch (error) {
+        guard(signal);
+        if (error instanceof WorkError || error instanceof InventoryFull) throw error;
+        if (spiral.climbed) throw new WorkError(`Не удалось продолжить спиральную рубку. ${error.message}`);
+        onStatus(`Спиральная рубка прервана: ${error.message}`);
+      } finally {
+        if (spiral.reserved) {
+          spiral.reserved = false;
+          await Promise.resolve(crew.request("target", { dim, positions: [] })).catch(() => {});
+        }
+      }
+      guard(signal);
+      task.forestSpiral = null;
+      desired = "scan";
+      return;
+    }
     const block = bot.blockAt(target.position);
     if (!allowed(block)) {
       desired = "scan";
       return;
     }
     while (
-      task.scaffold &&
+      task.kind !== "forest" && task.scaffold &&
       bot.entity.position.y > block.position.y + 1 &&
       (await descendScaffold(signal))
     )
@@ -1766,9 +2472,10 @@ function createGatheringController(bot, options = {}, hooks = {}) {
       const phaseSettings = { ...bot.pathfinder.defaultMoveSettings };
       try {
         bot.pathfinder.setMoveOptions?.(FOREST_WALK);
-        await approachTrunk(block, signal);
+        if (!await approachTrunk(block, signal)) return;
       } catch (error) {
-        if (error instanceof NavigationError) await leaveForestHeight(signal);
+        if (error instanceof NavigationError && await returnForForestMaterials(signal)) return;
+        if (error instanceof NavigationError && !task.scaffolds.size) await leaveForestHeight(signal);
         throw error;
       } finally {
         if (!signal.aborted) bot.pathfinder.setMoveOptions?.(phaseSettings);
@@ -1876,6 +2583,7 @@ function createGatheringController(bot, options = {}, hooks = {}) {
     report(true);
   }
   async function selectTool(block, signal) {
+    const held = bot.heldItem ?? null;
     let candidates = bot.inventory
       .items()
       .filter(
@@ -1888,13 +2596,14 @@ function createGatheringController(bot, options = {}, hooks = {}) {
       if (axes.length) candidates = axes;
       else if (block.canHarvest(null)) candidates = [null];
     } else if (block.canHarvest(null)) candidates.push(null);
-    candidates.sort((a, b) => tool.getDigTime(block, a) - tool.getDigTime(block, b));
+    candidates.sort((a, b) => tool.getDigTime(block, a) - tool.getDigTime(block, b) ||
+      (held ? Number(b === held) - Number(a === held) : 0));
     if (!candidates.length)
       throw new WorkError(
         `Нет подходящего инструмента для ${block.name}. Положите инструмент в инвентарь и продолжите`,
       );
     const selected = candidates[0];
-    if (selected !== (bot.heldItem || null))
+    if (selected !== held)
       await operation(() => (selected ? bot.equip(selected, "hand") : bot.unequip("hand")), signal);
     if (!block.canHarvest(bot.heldItem?.type ?? null))
       throw new WorkError("Нужен инструмент, который сохраняет дроп блока");
@@ -1908,22 +2617,8 @@ function createGatheringController(bot, options = {}, hooks = {}) {
     await selectTool(block, signal);
     desired = "dig";
   }
-  async function dig(signal) {
-    if (inventoryFull()) {
-      desired = "scan";
-      return;
-    }
-    if (task.count && task.mined >= task.count) {
-      desired = "scan";
-      return;
-    }
-    const block = bot.blockAt(target.position);
-    if (!allowed(block)) {
-      desired = "scan";
-      return;
-    }
-    if (plan.supportBlock(bot, block)) throw new Error("Бот стоит на выбранном блоке");
-    if (crew && underPlayer(plan.key(block.position))) throw new Error("На блоке стоит другой бот");
+  async function harvestBlock(block, signal, check, digBlock = originalDig) {
+    await releaseForestVine(signal);
     if (!bot.canDigBlock(block)) throw new Error("Блок вне досягаемости");
     const face = visibleFace(block);
     if (!face) throw new Error("Грань блока закрыта; выбираю другую цель");
@@ -1937,21 +2632,43 @@ function createGatheringController(bot, options = {}, hooks = {}) {
         guard(signal);
         return false;
       });
-    trackDig(block);
+    const counted = matchesTarget(block);
+    const temporary = task.kind === "forest" && forestSupport(block);
     await operation(
-      () => digWithAim(block, face, signal, bot.dig.bind(bot)),
+      () => digWithAim(block, face, signal, (current, ...args) => {
+        if (bot.blockAt(current.position)?.type !== current.type) throw new Error("Блок изменился во время наведения");
+        check();
+        trackDig(current, temporary);
+        return digBlock(current, ...args);
+      }),
       signal,
       Math.max(settings.operationTimeoutMs, tool.getDigTime(block, bot.heldItem) + 5000),
     );
+    await confirmBlockRemoved(block, signal);
+    if (counted) task.mined++;
+    task.failed.delete(plan.key(block.position));
+  }
+  async function confirmBlockRemoved(block, signal) {
     // Mineflayer usually resolves after the update; allow a delayed server ack.
     const confirmBy = now() + 1000;
-    while (bot.blockAt(block.position)?.type === block.type && now() < confirmBy)
-      await wait(25, signal);
-    if (bot.blockAt(block.position)?.type === block.type)
-      throw new Error("Сервер не подтвердил разрушение блока");
-    task.mined++;
-    task.failed.delete(plan.key(block.position));
-    if (task.forestTrunk && plan.isWood(block.name)) retryExposedLogs(block.position);
+    while (bot.blockAt(block.position)?.type === block.type && now() < confirmBy) await wait(25, signal);
+    if (bot.blockAt(block.position)?.type === block.type) throw new Error("Сервер не подтвердил разрушение блока");
+  }
+  async function dig(signal) {
+    if (inventoryFull() || (task.count && task.mined >= task.count)) {
+      desired = "scan";
+      return;
+    }
+    const block = bot.blockAt(target.position);
+    if (!allowed(block)) {
+      desired = "scan";
+      return;
+    }
+    await harvestBlock(block, signal, () => {
+      if (plan.supportBlock(bot, block)) throw new Error("Бот стоит на выбранном блоке");
+      if (crew && underPlayer(plan.key(block.position))) throw new Error("На блоке стоит другой бот");
+    }, bot.dig.bind(bot));
+    if (task.forestTrunk && plan.isWood(block.name)) retryExposedLogs();
     if (task.kind === "mine" || task.area) await lightPassage(signal);
     const next =
       (!task.area || task.forestTrunk) &&
@@ -1961,7 +2678,7 @@ function createGatheringController(bot, options = {}, hooks = {}) {
     const reachable = next && !plan.supportBlock(bot, next) && visibleFace(next);
     if (reachable || (next && task.forestTrunk)) {
       target = next;
-      desired = reachable ? "equip" : "move";
+      desired = reachable && !task.forestSpiral ? "equip" : "move";
       return;
     }
     if (task.forestTrunk) {
@@ -2047,7 +2764,9 @@ function createGatheringController(bot, options = {}, hooks = {}) {
     }
   }
   async function pickup(signal) {
-    for (const entity of pickupOnly ? [target] : drops()) {
+    const supplies = task.forestSupplyDrops;
+    task.forestSupplyDrops = null;
+    for (const entity of pickupOnly ? [target] : drops().filter(entity => !supplies || supplies.has(entity.id))) {
       guard(signal);
       if (entity.isValid === false || picked.has(entity.id)) continue;
       if (inventoryFull()) {
@@ -2088,6 +2807,7 @@ function createGatheringController(bot, options = {}, hooks = {}) {
   }
   async function deposit(signal) {
     if (!hasStorage()) throw new WorkError("Добавьте сундук или группу сундуков во вкладке «Добыча»");
+    if (task.kind === "forest" && task.scaffolds.size) await leaveForestHeight(signal);
     const depositOnly = task.kind === "deposit";
     const depositRevision = revision;
     const positions = storagePositions();
@@ -2173,13 +2893,16 @@ function createGatheringController(bot, options = {}, hooks = {}) {
     const groups = settings.storageGroups.length ? storage.normalizeStorageGroups(settings.storageGroups) :
       [{ id: "legacy", name: "Сундук", enabled: true, filters: ["#all"], chests: [chest] }];
     let scaffoldReserve = task.scaffold ? settings.travelBlockReserve : 0;
+    let woodReserve = task.forestTrunk && task.scaffold ? Math.min(16, scaffoldReserve) : 0;
     const buckets = new Map();
     let unmatched = 0;
     for (const item of [...bot.inventory.items()]) {
       if (plan.keepItem(bot, item)) continue;
       if (farming.isFarming(task) && farming.CROPS.some((crop) => item.name === crop.seed)) continue;
       if (task.kind === "forest" && task.replantSaplings && /(?:_sapling|_propagule)$/.test(item.name)) continue;
-      const keep = plan.SCAFFOLD_ITEMS.has(item.name) ? Math.min(item.count, scaffoldReserve) : 0;
+      const keep = plan.SCAFFOLD_ITEMS.has(item.name) ? Math.min(item.count, scaffoldReserve) :
+        forestMaterial(item) ? Math.min(item.count, scaffoldReserve, woodReserve) : 0;
+      if (forestMaterial(item)) woodReserve -= keep;
       scaffoldReserve -= keep;
       const remaining = item.count - keep;
       if (!remaining) continue;
@@ -2646,27 +3369,37 @@ function createGatheringController(bot, options = {}, hooks = {}) {
     if (task && !pauseRequested) report();
   }
   function itemDrop(entity) {
-    if (
-      task &&
-      entity.getDroppedItem?.() &&
-      !picked.has(entity.id) &&
-      [...(task.digSites?.values() || [])].some(
-        (site) =>
-          now() - site.time <= 5000 &&
-          entity.position.distanceTo(site.position.offset(0.5, 0.5, 0.5)) <= 3,
-      )
-    )
-      trackedDrops.set(entity.id, entity);
+    if (!task || picked.has(entity.id)) return;
+    const stack = entity.getDroppedItem?.();
+    if (!stack) return;
+    if (trackedDrops.has(entity.id)) { trackedDrops.set(entity.id, entity); return; }
+    let nearest = null, distance = 3;
+    for (const site of task.digSites?.values() || []) {
+      if (now() - site.time > 5000) continue;
+      const fromSite = entity.position.distanceTo(site.position.offset(0.5, 0.5, 0.5));
+      if (fromSite <= distance) { nearest = site; distance = fromSite; }
+    }
+    if (!nearest) return;
+    if (nearest.temporary && nearest.name === stack.name) {
+      task.recoveredDrops ||= new Set();
+      task.recoveredDrops.add(entity.id);
+    }
+    trackedDrops.set(entity.id, entity);
   }
   function blockPlaced(previous, block) {
     if (
       task && (task.scaffold || travelRouting()) &&
+      (task.kind !== "forest" || forestPlacing) &&
       block &&
       previous?.boundingBox === "empty" &&
       (travelRouting() || plan.insideTask(task, block.position)) &&
       bot.pathfinder.currentMove?.toPlace.some((place) => place.vec.equals(block.position))
     )
       task.scaffolds.set(plan.key(block.position), block.type);
+  }
+  function forestSupportChanged(previous, block) {
+    if (task?.kind === "forest" && previous && block && previous.type !== block.type && forestSupport(previous))
+      task.scaffolds.delete(plan.key(previous.position));
   }
   function collected(collector, entity) {
     if (!task || collector.id !== bot.entity.id || picked.has(entity.id)) return;
@@ -2683,7 +3416,7 @@ function createGatheringController(bot, options = {}, hooks = {}) {
       const failedKey = `item:${entity.id}`;
       if ((task.failed.get(failedKey) || 0) >= settings.maxAttempts) task.missedDrops--;
       task.failed.delete(failedKey);
-      task.collected += count;
+      if (!task.recoveredDrops?.delete(entity.id)) task.collected += count;
       report();
     }
   }
@@ -2990,10 +3723,13 @@ function createGatheringController(bot, options = {}, hooks = {}) {
       await defense.dispose();
       mineIndex.dispose();
       if (bot.dig === routeDig) bot.dig = originalDig;
+      if (bot.pathfinder.handlesDigTool === handlesDigTool) delete bot.pathfinder.handlesDigTool;
+      if (bot.pathfinder.scaffoldItems === forestPlacementItems) delete bot.pathfinder.scaffoldItems;
       bot.off("physicsTick", tick);
       bot.off("itemDrop", itemDrop);
       bot.off("playerCollect", collected);
       bot.off("blockPlaced", blockPlaced);
+      bot.off("blockUpdate", forestSupportChanged);
       await stop();
       clearCancelledOpen();
       machine.onStateExited();
@@ -3005,6 +3741,7 @@ function createGatheringController(bot, options = {}, hooks = {}) {
   bot.on("itemDrop", itemDrop);
   bot.on("playerCollect", collected);
   bot.on("blockPlaced", blockPlaced);
+  bot.on("blockUpdate", forestSupportChanged);
   crew?.setBeat(() => {
     if (disposed || !bot.entity?.position) return null;
     const active = storageInspectionPaused ? null : task?.kind === "deliver" ? deliveryContext?.task : task;
@@ -3012,13 +3749,16 @@ function createGatheringController(bot, options = {}, hooks = {}) {
     if (dim !== floorCursor.dim) {
       // Floors are per dimension: reread them after a portal.
       sharedFloors.clear();
+      sharedForestSupports.clear();
       floorCursor = { seq: 0, epoch: floorCursor.epoch, dim };
     }
     return {
       pos: crewPosition(),
       dim,
       scope: active && active.kind !== "deposit" ? crewTools.scopeOf(active) : null,
-      target: active && target?.position && !target.getDroppedItem ? target.position : null,
+      target: active && !active.forestSpiral && target?.position && !target.getDroppedItem ? target.position : null,
+      keepTargets: Boolean(active?.forestSpiral?.reserved),
+      forestSupports: active?.kind === "forest" ? [...active.scaffolds.keys()] : [],
       held: site ? [{ scope: site.scope, key: site.key, x: site.x, y: site.y, z: site.z, cap: site.cap }] : [],
       floors: floorOutbox.splice(0, 512),
       floorSeq: floorCursor.seq,
@@ -3032,6 +3772,7 @@ function createGatheringController(bot, options = {}, hooks = {}) {
       floorOutbox.push(...passageFloors.keys());
     }
     floorCursor = { seq: Number(reply.floorSeq) || 0, epoch: reply.floorEpoch, dim: floorCursor.dim };
+    sharedForestSupports = new Set(reply.forestSupports || []);
     for (const key of reply.floors || []) sharedFloors.add(key);
     for (const key of sharedFloors) {
       if (sharedFloors.size <= 40000) break;

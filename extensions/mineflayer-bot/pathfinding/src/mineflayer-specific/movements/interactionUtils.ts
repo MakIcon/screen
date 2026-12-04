@@ -14,7 +14,7 @@ import { MovementExecutor } from './movementExecutor'
 import { ClimbAwarePhysics } from '../climbablePhysics'
 import { waitForMiningGround } from '../miningGround'
 import type { Block, RayType } from '../../types'
-import { faceToVec, Task } from '../../utils'
+import { faceToVec, getScaffoldItems, Task } from '../../utils'
 import { handleBlockEvent, waitForSettledBlockPredicate, toBlockPositionEventName, waitForSettledBlockStateAtPosition } from '../../customBlockEvents'
 
 const debug = require('debug')
@@ -229,7 +229,7 @@ export class PlaceHandler extends InteractHandler {
         return bot.inventory.items().find((item) => item.name === 'water_bucket') ?? null
       }
       case 'solid': {
-        return bot.inventory.items().find((item) => BlockInfo.scaffoldingBlockItems.has(item.type)) ?? null
+        return getScaffoldItems(bot)[0] ?? null
       }
       case 'replaceable': {
         throw new Error('Not implemented')
@@ -613,12 +613,6 @@ export class BreakHandler extends InteractHandler {
 
       case 'solid': {
         await waitForMiningGround(bot, () => this.cancelled || this.move.aborted || bot.pathfinder.abortCalculation)
-        if (item === null) {
-          if (this.getCurrentItem(bot) !== null) await bot.unequip(this.offhand ? 'off-hand' : 'hand')
-        } else if (this.getCurrentItem(bot) !== item) {
-          await this.equipItem(bot, item)
-        }
-
         const block = await bot.world.getBlock(this.vec) as Block | null
         if (block == null) {
           logBreak('Error: Block is null')
@@ -631,6 +625,12 @@ export class BreakHandler extends InteractHandler {
         const aim = hit != null ? hit.intersect.minus(faceToVec(hit.face).scaled(0.001)) : this.vec.offset(0.5, 0.5, 0.5)
         logBreak(`Looking at the reachable face of ${this.vec} to start digging.`)
         await bot.lookAt(aim, this.settings.forceLook)
+
+        // The gathering controller selects its tool inside bot.dig.
+        if (!bot.pathfinder.handlesDigTool?.() && this.getCurrentItem(bot) !== item) {
+          if (item === null) await bot.unequip(this.offhand ? 'off-hand' : 'hand')
+          else await this.equipItem(bot, item)
+        }
 
         logBreak(`Calling bot.dig on ${block.name}`)
         // Let Mineflayer send the exposed face as well as the correct look;
